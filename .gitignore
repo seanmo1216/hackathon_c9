@@ -1,0 +1,16 @@
+# GRID hackathon data: licensed for the event only, must never be committed
+data/
+*.jsonl.zst
+*.jsonl
+*.zst
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+
+# OS
+.DS_Store
+Thumbs.db
