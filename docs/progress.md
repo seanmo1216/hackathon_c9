@@ -378,3 +378,16 @@ Running log of tasks from `docs/PLAN.md` in execution order.
   - Documented all columns and causal definitions in `docs/features.md`.
   - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_window_features.py -q` → `2 passed in 0.93s`.
 - **Unverified / notes:** None.
+
+### Task 4.5 — Heatmap differences per player vs role average by phase (`src/heatmaps.py`)
+- **Status:** pass
+- **Files changed:** `src/heatmaps.py`, `tests/test_heatmaps.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/heatmaps/{player_heatmaps.parquet,top_heatmap_cells.csv,heatmap_report.md,plots/*.png}` (git-ignored)
+- **Acceptance check & output:**
+  - Small 3-game test (`.\.venv\Scripts\python.exe -m src.heatmaps --series 2754338`): `1,583` player-phase-cell rows across 10 players and 3 phases (`0–14`, `14–25`, `25+ min`), `427` over-occupied on-map cells, all linking to replay moments (`?game_id=...&t=...&series_id=...`).
+  - Full run across all `1,737` games (`282` players):
+    - `player_heatmaps.parquet`: `119,601` `(player_id, role, game_phase, gx, gy)` cells on a `15 × 15` (`1,000 × 1,000` unit) side-normalized grid (`(x, y)` on Blue; `(15000 - y, 15000 - x)` on Red across the river diagonal).
+    - `top_heatmap_cells.csv`: `16,188` over-occupied on-map cells (`freq_diff > +0.2%`, `n >= 3`, excluding `own_base`) with `mean_value_pts` and replay deep links.
+    - Generated 5 Cloud9 Kia 3-phase heatmap PNGs under `artifacts/heatmaps/plots/` (`heatmap_thanatos_top.png`, `heatmap_blaber_jg.png`, `heatmap_loki_mid.png`, `heatmap_zven_bot.png`, `heatmap_vulcan_sup.png`) and `artifacts/heatmaps/heatmap_report.md`:
+      - Example Cloud9 Kia highlights: **Thanatos** (`top`, `14–25 min`, cell `(12, 5)` `bot_lane`, `n=36`, `+0.28%` vs role, mean value `-1.29` WP pts, `?game_id=e2cadf31-d3f6-444a-a937-606a25000c12&t=1080&series_id=2825038`); **Blaber** (`jg`, `25+ min`, cell `(8, 4)` `own_jungle`, `n=48`, `+0.45%` vs role, mean value `-1.04` WP pts, `?game_id=cb309ffc-c8e1-4c18-bc98-da0769186711&t=1665&series_id=2796178`); **Loki** (`mid`, `25+ min`, cell `(7, 4)` `own_jungle`, `n=17`, `+0.31%` vs role, mean value `-2.61` WP pts, `?game_id=cc5c8d74-36cb-4230-b8b3-b48a65ea2fa6&t=2475&series_id=3000372`); **Zven** (`bot`, `25+ min`, cell `(10, 4)` `dragon_pit`, `n=29`, `+0.41%` vs role, mean value `-2.75` WP pts, `?game_id=aeb25ea8-4b5f-44c9-a7e7-bfd4e9465d7c&t=1695&series_id=2796222`); **Vulcan** (`sup`, `25+ min`, cell `(8, 7)` `mid_lane`, `n=50`, `+0.52%` vs role, mean value `-1.17` WP pts, `?game_id=a13c03df-d755-4aba-867f-ed2ca16432ec&t=2310&series_id=2964597`).
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_heatmaps.py -q` → `3 passed in 0.87s`.
+- **Unverified / notes:** Caught and stripped trailing whitespace in `meta/players.csv` (`"Loki "` → `"Loki"`).
