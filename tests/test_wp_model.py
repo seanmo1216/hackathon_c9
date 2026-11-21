@@ -35,10 +35,10 @@ def small_run(small_df):
 def test_constraints_cover_features():
     assert set(wm.WP_FEATURE_COLS) == set(wm.MONOTONE_CONSTRAINTS)
     assert "patch_num" not in wm.WP_FEATURE_COLS
-    assert len(wm.WP_FEATURE_COLS) == 34
+    assert len(wm.WP_FEATURE_COLS) == 52
     assert sum(v == 1 for v in wm.MONOTONE_CONSTRAINTS.values()) == 30
     assert all(wm.MONOTONE_CONSTRAINTS[c] == 0 for c in
-               ["game_time", "next_dragon_timer", "next_baron_timer", "blue_side"])
+               ["game_time", "next_dragon_timer", "next_baron_timer", "blue_side"] + wm._POSITIONAL)
 
 
 def test_small_subset_has_both_classes_and_6_games(small_df):
@@ -134,3 +134,7 @@ def test_top_swings_non_overlapping():
 def test_full_calibration_within_3pts():
     t = pd.read_csv(OUT / "calibration_table.csv")
     assert (t["abs_error"] <= 0.03).all(), t[t["abs_error"] > 0.03]
+    m = json.loads((OUT / "metrics.json").read_text())
+    assert m.get("all_time_buckets_within_3pts") is True
+    for b in m["time_buckets"]:
+        assert b["max_decile_abs_error"] <= 0.03, b

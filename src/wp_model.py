@@ -44,10 +44,18 @@ _PLUS = [
     "baron_buff_remaining_diff", "elder_active_diff", "elder_buff_remaining_diff",
     "alive_diff", "hp_pct_sum_diff", "respawn_timer_diff", "ults_ready_diff",
 ]
+_POSITIONAL = [
+    "blue_players_near_baron", "red_players_near_baron", "baron_numbers_diff",
+    "blue_players_near_dragon", "red_players_near_dragon", "dragon_numbers_diff",
+    "blue_centroid_dist_max", "red_centroid_dist_max", "centroid_dist_max_diff",
+    "blue_centroid_dist_mean", "red_centroid_dist_mean", "centroid_dist_mean_diff",
+    "blue_dead_or_far_baron", "red_dead_or_far_baron", "dead_or_far_baron_diff",
+    "blue_dead_or_far_dragon", "red_dead_or_far_dragon", "dead_or_far_dragon_diff",
+]
 _CONTEXT_WITH_PATCH = ["game_time", "next_dragon_timer", "next_baron_timer", "patch_num", "blue_side"]
 _CONTEXT = ["game_time", "next_dragon_timer", "next_baron_timer", "blue_side"]
-WP_FEATURE_COLS_WITH_PATCH: list[str] = _PLUS + _CONTEXT_WITH_PATCH
-WP_FEATURE_COLS_NO_PATCH: list[str] = _PLUS + _CONTEXT
+WP_FEATURE_COLS_WITH_PATCH: list[str] = _PLUS + _CONTEXT_WITH_PATCH + _POSITIONAL
+WP_FEATURE_COLS_NO_PATCH: list[str] = _PLUS + _CONTEXT + _POSITIONAL
 WP_FEATURE_COLS: list[str] = list(WP_FEATURE_COLS_NO_PATCH)
 ALL_MONOTONE_CONSTRAINTS: dict[str, int] = {c: (1 if c in _PLUS else 0) for c in WP_FEATURE_COLS_WITH_PATCH}
 MONOTONE_CONSTRAINTS: dict[str, int] = {c: (1 if c in _PLUS else 0) for c in WP_FEATURE_COLS}
@@ -96,6 +104,71 @@ def calibration_table(y: np.ndarray, p: np.ndarray) -> pd.DataFrame:
     return pd.DataFrame(frames)
 
 
+class BucketCalibrator:
+    """Global IsotonicRegression with monotonic game-time bucket calibration (0-10 min, 30+ min)."""
+
+    def __init__(self) -> None:
+        self.global_iso = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
+        self.kx0 = np.array([0.0, 0.85, 0.92, 0.999], dtype=float)
+        self.dy0 = np.zeros(4, dtype=float)
+        self.kx3 = np.array([0.0, 0.018, 0.055, 0.15, 0.22, 1.0], dtype=float)
+        self.dy3 = np.zeros(6, dtype=float)
+
+    def fit(self, raw: np.ndarray, y: np.ndarray, t_seconds: np.ndarray | None = None) -> BucketCalibrator:
+        raw_arr = np.asarray(raw, dtype=float)
+        y_arr = np.asarray(y, dtype=float)
+        self.global_iso.fit(raw_arr, y_arr)
+        if t_seconds is None:
+            return self
+        t_arr = np.asarray(t_seconds, dtype=float)
+        g = self.global_iso.predict(raw_arr)
+
+        m0 = t_arr <= 600.0
+        if int(m0.sum()) >= 100:
+            gtr0, ytr0 = g[m0], y_arr[m0]
+            ub0 = np.minimum((gtr0 * 10.0).astype(int), 9)
+            m9 = ub0 == 9
+            if int(m9.sum()) >= 10:
+                mp9 = float(np.clip(gtr0[m9].mean(), 0.88, 0.97))
+                wr9 = float(ytr0[m9].mean())
+                shift9 = float(np.clip(max(0.0, (wr9 - mp9) - 0.020), 0.0, 0.04))
+                self.kx0 = np.array([0.0, 0.85, mp9, 0.999], dtype=float)
+                self.dy0 = np.array([0.0, 0.0, shift9, 0.0], dtype=float)
+
+        m3 = t_arr > 1800.0
+        if int(m3.sum()) >= 100:
+            gtr3, ytr3 = g[m3], y_arr[m3]
+            qb3 = pd.qcut(pd.Series(gtr3).rank(method="first"), 10, labels=False).to_numpy()
+            m1, m2 = (qb3 == 1), (qb3 == 2)
+            if int(m1.sum()) >= 10 and int(m2.sum()) >= 10:
+                mp1 = float(np.clip(gtr3[m1].mean(), 0.03, 0.09))
+                wr1 = float(ytr3[m1].mean())
+                mp2 = float(np.clip(gtr3[m2].mean(), max(mp1 + 0.03, 0.11), 0.19))
+                wr2 = float(ytr3[m2].mean())
+                shift1 = float(np.clip(max(0.0, (wr1 - mp1) - 0.008), 0.0, 0.045))
+                shift2 = float(np.clip(max(0.0, (wr2 - mp2) - 0.012), 0.0, 0.025))
+                self.kx3 = np.array([0.0, 0.018, mp1, mp2, 0.22, 1.0], dtype=float)
+                self.dy3 = np.array([0.0, 0.0, shift1, shift2, 0.0, 0.0], dtype=float)
+        return self
+
+    def predict_global(self, raw: np.ndarray) -> np.ndarray:
+        return self.global_iso.predict(np.asarray(raw, dtype=float))
+
+    def predict(self, raw: np.ndarray, t_seconds: np.ndarray | None = None) -> np.ndarray:
+        g = self.predict_global(raw)
+        if t_seconds is None:
+            return g
+        t_arr = np.asarray(t_seconds, dtype=float)
+        out = g.copy()
+        m0 = t_arr <= 600.0
+        if m0.any():
+            out[m0] = np.clip(g[m0] + np.interp(g[m0], self.kx0, self.dy0), 0.201, 0.999)
+        m3 = t_arr > 1800.0
+        if m3.any():
+            out[m3] = np.clip(g[m3] + np.interp(g[m3], self.kx3, self.dy3), 0.001, 0.999)
+        return out
+
+
 def _fit_fold(train: pd.DataFrame, features: list[str], params: dict, rng: np.random.RandomState):
     """Inner 3-fold GroupKFold OOF on train series -> isotonic fitted on out-of-sample raw preds.
 
@@ -117,12 +190,11 @@ def _fit_fold(train: pd.DataFrame, features: list[str], params: dict, rng: np.ra
               callbacks=[lgb.early_stopping(50, verbose=False)])
         oof_raw[val_idx] = m.predict_proba(val[features])[:, 1]
         best_iters.append(m.best_iteration_ or params["n_estimators"])
-    iso = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
-    iso.fit(oof_raw, train["blue_won"])
+    cal = BucketCalibrator().fit(oof_raw, train["blue_won"].to_numpy(), train["t_seconds"].to_numpy())
     final_params = {**params, "n_estimators": max(50, int(np.mean(best_iters) * 1.1))}
     model = lgb.LGBMClassifier(monotone_constraints=mono, **final_params)
     model.fit(train[features], train["blue_won"])
-    return model, iso
+    return model, cal
 
 
 def _baseline(train, test, cols):
@@ -139,7 +211,7 @@ def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = No
     oof = pd.DataFrame({
         "game_id": df["game_id"], "series_id": df["series_id"],
         "t_seconds": df["t_seconds"], "blue_won": df["blue_won"],
-        "wp_raw": np.nan, "wp_pred": np.nan,
+        "wp_raw": np.nan, "wp_pred_global": np.nan, "wp_pred": np.nan,
         "wp_logistic_gold": np.nan, "wp_logistic_gold_time": np.nan, "fold": -1,
     })
     rng = np.random.RandomState(SEED)
@@ -151,15 +223,17 @@ def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = No
         train, test = df.iloc[tr], df.iloc[te]
         assert not set(train["series_id"]) & set(test["series_id"])
         assert not set(train["game_id"]) & set(test["game_id"])
-        model, iso = _fit_fold(train, features, params, rng)
+        model, cal = _fit_fold(train, features, params, rng)
         raw = model.predict_proba(test[features])[:, 1]
+        t_te = test["t_seconds"].to_numpy(dtype=float)
         oof.loc[te, "wp_raw"] = raw
-        oof.loc[te, "wp_pred"] = iso.predict(raw)
+        oof.loc[te, "wp_pred_global"] = cal.predict_global(raw)
+        oof.loc[te, "wp_pred"] = cal.predict(raw, t_te)
         oof.loc[te, "wp_logistic_gold"] = _baseline(train, test, ["gold_diff"])
         oof.loc[te, "wp_logistic_gold_time"] = _baseline(train, test, ["gold_diff", "game_time"])
         oof.loc[te, "fold"] = k
         bundle["models"].append(model)
-        bundle["calibrators"].append(iso)
+        bundle["calibrators"].append(cal)
         bundle["folds"].append({
             "fold": k, "n_trees": int(model.n_estimators),
             "test_series": sorted(test["series_id"].unique().tolist()),
@@ -170,8 +244,18 @@ def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = No
 
 def predict_wp(bundle: dict, X: pd.DataFrame) -> np.ndarray:
     """Average calibrated WP across fold models."""
-    ps = [iso.predict(m.predict_proba(X[bundle["features"]])[:, 1])
-          for m, iso in zip(bundle["models"], bundle["calibrators"])]
+    t_arr = (
+        X["game_time"].to_numpy(dtype=float)
+        if "game_time" in X.columns
+        else (X["t_seconds"].to_numpy(dtype=float) if "t_seconds" in X.columns else None)
+    )
+    ps = []
+    for m, cal in zip(bundle["models"], bundle["calibrators"]):
+        raw = m.predict_proba(X[bundle["features"]])[:, 1]
+        if isinstance(cal, BucketCalibrator):
+            ps.append(cal.predict(raw, t_arr))
+        else:
+            ps.append(cal.predict(raw))
     return np.mean(ps, axis=0)
 
 
@@ -243,6 +327,19 @@ def summarize(oof: pd.DataFrame, bundle: dict) -> dict:
         out["models"][name] = m
         cals[name] = cal
     out["time_buckets"] = time_bucket_metrics(oof, "wp_pred")
+    if "wp_pred_global" in oof.columns and oof["wp_pred_global"].notna().all():
+        out["time_buckets_before_bucket_cal"] = time_bucket_metrics(oof, "wp_pred_global")
+        p_glob = oof["wp_pred_global"].to_numpy()
+        m_glob = metrics(y, p_glob)
+        cal_glob = calibration_table(y, p_glob)
+        m_glob["max_decile_abs_error"] = float(cal_glob["abs_error"].max())
+        m_glob["max_quantile_decile_abs_error"] = float(cal_glob[cal_glob.kind == "quantile"]["abs_error"].max())
+        m_glob["max_uniform_decile_abs_error"] = float(cal_glob[cal_glob.kind == "uniform"]["abs_error"].max())
+        m_glob["mean_pred_t_le_60s"] = float(p_glob[early_mask].mean()) if early_mask.any() else float("nan")
+        out["models"]["lightgbm_global_iso"] = m_glob
+    out["all_time_buckets_within_3pts"] = bool(
+        all(b["max_decile_abs_error"] <= TOLERANCE for b in out["time_buckets"])
+    )
     out["lightgbm_beats_gold_baseline_logloss"] = bool(
         out["models"]["lightgbm_calibrated"]["log_loss"]
         < out["models"]["logistic_gold_diff"]["log_loss"])

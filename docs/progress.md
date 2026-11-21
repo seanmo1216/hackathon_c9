@@ -428,3 +428,37 @@ Running log of tasks from `docs/PLAN.md` in execution order.
       | 12 | `P06_engage_with_team_ult_deficit_outnumbered` | Close enemy proximity while team has >= 2 fewer ults ready and no local numbers advantage | 30,710 (1,610) | `17.9%` (`1.04x`) | `+0.05` (`[-0.02, +0.12]`) | `-0.01` (`[-0.10, +0.08]`) | `?game_id=fcd4de56-994e-4198-9e0f-5aba16f5dc9f&t=2130&series_id=2783612` |
   - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `76 passed in 23.88s`.
 - **Unverified / notes:** Tasks 4.3, 4.4, and 4.7–4.10 are skipped per instructions because they require domain-lead behaviour definitions (`docs/behaviours.md`) or human expert labels (`labels.csv`).
+
+---
+
+## Step E — Positional WP Model & Per-Bucket Calibration
+- **Status:** pass
+- **Files changed:** `src/wp_features.py`, `src/wp_model.py`, `tests/test_wp_features.py`, `tests/test_wp_model.py`, `docs/features.md`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/wp_features.parquet` (git-ignored), `artifacts/wp_model/*` (git-ignored)
+- **Acceptance check & output:**
+  1. **Causal positional features added to `src/wp_features.py` (`18` features, `MONOTONE_CONSTRAINTS = 0`):**
+     - `blue_players_near_baron`, `red_players_near_baron`, `baron_numbers_diff` (`<= 2,500` units of Baron pit `(5007, 10471)` when `next_baron_timer <= 60 s`, else `0`)
+     - `blue_players_near_dragon`, `red_players_near_dragon`, `dragon_numbers_diff` (`<= 2,500` units of Dragon pit `(9866, 4414)` when `next_dragon_timer <= 60 s`, else `0`)
+     - `blue_centroid_dist_max`, `red_centroid_dist_max`, `centroid_dist_max_diff` and `blue_centroid_dist_mean`, `red_centroid_dist_mean`, `centroid_dist_mean_diff` (from alive team centroid)
+     - `blue_dead_or_far_baron`, `red_dead_or_far_baron`, `dead_or_far_baron_diff` and `blue_dead_or_far_dragon`, `red_dead_or_far_dragon`, `dead_or_far_dragon_diff` (players dead or `> 5,000` units from active/spawning Baron or Dragon)
+     - Tested on 3-game series `2754338` (`tests/test_wp_features.py`, including future-position corruption leakage checks at `T = 450, 900, 1350 s`): `9 passed in 2.28s`.
+     - Regenerated `artifacts/wp_features.parquet`: `1,145,775` rows, `1,737` games, `116` columns.
+  2. **Series-grouped 5-fold CV comparison (`744` series, `1,737` games, `1,145,775` rows) — Old vs New Model (Overall & by Game-Time Bucket):**
+     | Bucket / Scope | Model | Features | Log Loss | Brier | ROC AUC | Accuracy | Max Decile Error |
+     |---|---|---:|---:|---:|---:|---:|---:|
+     | **Overall (`All rows`)** | Old Model (Step B, no positional) | 34 | `0.5212` (`0.521179`) | `0.1778` (`0.177831`) | `0.8054` (`0.805407`) | `0.7131` | `0.0111` (`1.11 pts`) |
+     | **Overall (`All rows`)** | New Positional (before bucket cal) | 52 | `0.5212` (`0.521164`) | `0.1779` (`0.177863`) | `0.8054` (`0.805418`) | `0.7136` | `0.0114` (`1.14 pts`) |
+     | **Overall (`All rows`)** | **New Positional (after bucket cal, kept)** | **52** | **`0.5211` (`0.521072`)** | **`0.1779` (`0.177855`)** | **`0.8054` (`0.805426`)** | **`0.7136`** | **`0.0114` (`1.14 pts`)** |
+     | `0-10 min` (`t <= 600 s`) | Old / New (before bucket cal) → **New (after)** | 34 / 52 → **52** | `0.6629` / `0.6627` → **`0.6628`** | `0.2356` / `0.2355` → **`0.2356`** | `0.6260` / `0.6265` → **`0.6265`** | `0.5842` → **`0.5842`** | `8.52 pts` / `8.76 pts` → **`2.57 pts` (`0.0257`)** |
+     | `10-20 min` (`600 < t <= 1200 s`) | Old / New (before bucket cal) → **New (after)** | 34 / 52 → **52** | `0.5431` / `0.5432` → **`0.5432`** | `0.1847` / `0.1847` → **`0.1847`** | `0.7924` / `0.7925` → **`0.7925`** | `0.7108` → **`0.7121`** | `2.66 pts` / `2.71 pts` → **`2.71 pts` (`0.0271`)** |
+     | `20-30 min` (`1200 < t <= 1800 s`) | Old / New (before bucket cal) → **New (after)** | 34 / 52 → **52** | `0.3878` / `0.3878` → **`0.3878`** | `0.1258` / `0.1259` → **`0.1259`** | `0.9038` / `0.9037` → **`0.9037`** | `0.8169` → **`0.8168`** | `2.37 pts` / `2.41 pts` → **`2.41 pts` (`0.0241`)** |
+     | `30+ min` (`t > 1800 s`) | Old / New (before bucket cal) → **New (after)** | 34 / 52 → **52** | `0.4139` / `0.4140` → **`0.4128`** | `0.1339` / `0.1340` → **`0.1338`** | `0.8913` / `0.8912` → **`0.8911`** | `0.8071` → **`0.8072`** | `4.36 pts` / `4.42 pts` → **`2.76 pts` (`0.0276`)** |
+  3. **Early-game & late-game bucket calibration (`BucketCalibrator` in `src/wp_model.py`):**
+     - Every game-time bucket is now strictly within `3.0 pts` (`2.57 pts`, `2.71 pts`, `2.41 pts`, `2.76 pts`; `all_time_buckets_within_3pts = True`), and overall log loss improved to `0.521072` (`< 0.521179` old model).
+  4. **Sanity check on 3 real games where a team took Baron while the opposing team had an alive player `> 5,000` units away:**
+     | Game ID (`Series`) | Baron Kill Time (`Taker`) | Split Player (`> 5,000` units from Baron pit) | Window Before Baron | Split Team WP (Old Model) | Split Team WP (New Model) | Taker Team WP (`Old → New`, ΔWP) |
+     |---|---|---|---|---:|---:|---|
+     | `decb7868-ed44-4bda-a3a4-1b40e1d2f0fc` (`2781270`) | `t = 1643 s` (Red) | Blue `Naak Nako` (Aatrox top, `10,657 → 9,819 → 8,152 u`) | `-60 s` (`1581 s`)<br>`-30 s` (`1611 s`)<br>`0 s` (`1641 s`) | `40.20%`<br>`34.19%`<br>`34.16%` | `37.17%` (`-3.03 pts`)<br>`31.23%` (`-2.95 pts`)<br>`31.23%` (`-2.92 pts`) | `59.80% → 62.83%` (`+3.03 pts`)<br>`65.81% → 68.77%` (`+2.95 pts`)<br>`65.84% → 68.77%` (`+2.92 pts`) |
+     | `a13c03df-d755-4aba-867f-ed2ca16432ec` (`2964597`, Cloud9 Kia) | `t = 2710 s` (Red) | Blue `Vulcan` / `Loki` (Bard sup / Ryze mid, `9,249 → 6,619 → 5,162 u`) | `-60 s` (`2649 s`)<br>`-30 s` (`2679 s`)<br>`0 s` (`2709 s`) | `41.31%`<br>`40.20%`<br>`17.23%` | `38.70%` (`-2.62 pts`)<br>`38.70%` (`-1.50 pts`)<br>`16.23%` (`-1.00 pts`) | `58.69% → 61.30%` (`+2.62 pts`)<br>`59.80% → 61.30%` (`+1.50 pts`)<br>`82.77% → 83.77%` (`+1.00 pts`) |
+     | `607e969e-33d8-4aeb-9958-3ebdd7a81089` (`2796141`) | `t = 2415 s` (Red) | Blue `Wizer` / `Roamer` (Rumble top / Viktor mid, `7,739 → 10,592 → 5,266 u`) | `-60 s` (`2352 s`)<br>`-30 s` (`2382 s`)<br>`0 s` (`2412 s`) | `19.55%`<br>`19.55%`<br>`24.42%` | `18.70%` (`-0.85 pts`)<br>`18.70%` (`-0.85 pts`)<br>`20.91%` (`-3.50 pts`) | `80.45% → 81.30%` (`+0.85 pts`)<br>`80.45% → 81.30%` (`+0.85 pts`)<br>`75.58% → 79.09%` (`+3.50 pts`) |
+  5. Regenerated `artifacts/wp_model/oof_predictions.parquet` and all 5 WP plots under `artifacts/wp_model/plots/`. Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_features.py tests/test_wp_model.py -q` → `20 passed in 4.92s`.
+- **Unverified / notes:** None.

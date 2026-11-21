@@ -97,3 +97,24 @@ Win probability values (`wp_start`, `wp_end`, `value`) and team-context diffs (`
 | `game_phase` | `str` | Game phase bucket: `early_0_14` (`< 840 s`), `mid_14_25` (`840..1499 s`), `late_25_plus` (`>= 1500 s`). |
 | `game_phase_id` | `int16` | Integer code (`0, 1, 2`) for `game_phase`. |
 | `patch`, `patch_num` | `str`, `float` | Game patch string (e.g. `"15.1"`) and numeric representation (`15.01`). |
+
+---
+
+## 5. Team-State Positional Features in `wp_features.parquet` (Step E)
+
+Every feature below is computed causally at each `3 s` grid timestamp `t_seconds` (`<= t_seconds` only) and included in `src/wp_features.py` and `src/wp_model.py` (`MONOTONE_CONSTRAINTS = 0`):
+
+| Column | Type | Description |
+|---|---|---|
+| `blue_players_near_baron`, `red_players_near_baron` | `float` | Count of alive players on Blue/Red within `2,500` units of the Baron pit `(5007, 10471)` when Baron is alive or spawns within `60 s` (`next_baron_timer <= 60`), otherwise `0.0`. |
+| `baron_numbers_diff` | `float` | `blue_players_near_baron - red_players_near_baron` (`0.0` when `next_baron_timer > 60`). |
+| `blue_players_near_dragon`, `red_players_near_dragon` | `float` | Count of alive players on Blue/Red within `2,500` units of the Dragon pit `(9866, 4414)` when Dragon/Elder is alive or spawns within `60 s` (`next_dragon_timer <= 60`), otherwise `0.0`. |
+| `dragon_numbers_diff` | `float` | `blue_players_near_dragon - red_players_near_dragon` (`0.0` when `next_dragon_timer > 60`). |
+| `blue_centroid_dist_mean`, `red_centroid_dist_mean` | `float` | Mean Euclidean distance of alive players on Blue/Red from their team's alive centroid (`0.0` if `< 2` players alive). |
+| `centroid_dist_mean_diff` | `float` | `blue_centroid_dist_mean - red_centroid_dist_mean`. |
+| `blue_centroid_dist_max`, `red_centroid_dist_max` | `float` | Maximum Euclidean distance of any alive player on Blue/Red from their team's alive centroid (captures sidelane split-pushing). |
+| `centroid_dist_max_diff` | `float` | `blue_centroid_dist_max - red_centroid_dist_max`. |
+| `blue_dead_or_far_baron`, `red_dead_or_far_baron` | `float` | Count of players on Blue/Red who are dead or `> 5,000` units from the Baron pit when Baron is active/spawning (`next_baron_timer <= 60`), otherwise `0.0`. |
+| `dead_or_far_baron_diff` | `float` | `blue_dead_or_far_baron - red_dead_or_far_baron`. |
+| `blue_dead_or_far_dragon`, `red_dead_or_far_dragon` | `float` | Count of players on Blue/Red who are dead or `> 5,000` units from the Dragon pit when Dragon/Elder is active/spawning (`next_dragon_timer <= 60`), otherwise `0.0`. |
+| `dead_or_far_dragon_diff` | `float` | `blue_dead_or_far_dragon - red_dead_or_far_dragon`. |

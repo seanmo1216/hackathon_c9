@@ -56,7 +56,13 @@ def test_three_games_shape_and_columns(feats, inputs, meta):
               "elder_active_diff", "elder_buff_remaining_diff", "alive_diff", "hp_pct_sum_diff",
               "blue_respawn_timer_sum", "respawn_timer_diff", "blue_max_respawn", "ults_ready_diff",
               "next_dragon_timer", "next_baron_timer", "blue_side", "patch", "patch_num", "blue_won",
-              "blue_team_id", "red_team_id", "series_id", "blue_ocean_drake", "red_ocean_drake"]:
+              "blue_team_id", "red_team_id", "series_id", "blue_ocean_drake", "red_ocean_drake",
+              "blue_players_near_baron", "red_players_near_baron", "baron_numbers_diff",
+              "blue_players_near_dragon", "red_players_near_dragon", "dragon_numbers_diff",
+              "blue_centroid_dist_mean", "red_centroid_dist_mean", "centroid_dist_mean_diff",
+              "blue_centroid_dist_max", "red_centroid_dist_max", "centroid_dist_max_diff",
+              "blue_dead_or_far_baron", "red_dead_or_far_baron", "dead_or_far_baron_diff",
+              "blue_dead_or_far_dragon", "red_dead_or_far_dragon", "dead_or_far_dragon_diff"]:
         assert c in feats.columns, c
     assert set(feats["blue_won"].unique()) <= {0, 1}
     assert (feats["blue_side"] == 1).all()
@@ -91,6 +97,15 @@ def test_values_sane(feats, inputs):
         n_tower = ((o["game_id"] == gid) & (o["objective_family"] == "tower") & (o["action"] == "destroy")).sum()
         last = g.iloc[-1]
         assert last["blue_towers"] + last["red_towers"] == n_tower
+    # positional features: 0 when timer > 60, max >= mean >= 0
+    assert (feats.loc[feats["next_baron_timer"] > 60, "blue_players_near_baron"] == 0).all()
+    assert (feats.loc[feats["next_baron_timer"] > 60, "red_players_near_baron"] == 0).all()
+    assert (feats.loc[feats["next_baron_timer"] > 60, "blue_dead_or_far_baron"] == 0).all()
+    assert (feats.loc[feats["next_dragon_timer"] > 60, "blue_players_near_dragon"] == 0).all()
+    assert (feats["blue_centroid_dist_max"] + 1e-9 >= feats["blue_centroid_dist_mean"]).all()
+    assert (feats["red_centroid_dist_max"] + 1e-9 >= feats["red_centroid_dist_mean"]).all()
+    assert (feats["baron_numbers_diff"] == feats["blue_players_near_baron"] - feats["red_players_near_baron"]).all()
+    assert (feats["dragon_numbers_diff"] == feats["blue_players_near_dragon"] - feats["red_players_near_dragon"]).all()
 
 
 def _corrupt(states: pd.DataFrame, objs: pd.DataFrame, T: int, rng: np.random.Generator):
@@ -98,6 +113,9 @@ def _corrupt(states: pd.DataFrame, objs: pd.DataFrame, T: int, rng: np.random.Ge
     late = (s["t_seconds"] > T).to_numpy()
     for c in ["net_worth", "gold", "xp", "level", "kills", "hp_pct", "respawn_clock"]:
         s.loc[late, c] = rng.integers(0, 20000, late.sum()).astype(s[c].dtype)
+    for c in ["x", "y", "x_interp", "y_interp"]:
+        if c in s.columns:
+            s.loc[late, c] = rng.uniform(500.0, 14500.0, late.sum())
     s.loc[late, "alive"] = rng.random(late.sum()) < 0.5
     s.loc[late, "ult_ready"] = rng.random(late.sum()) < 0.5
     o = objs.copy()

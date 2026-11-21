@@ -21,10 +21,18 @@ DRAGON_TYPES = {
 }
 BARON_BUFF_S = 180.0
 ELDER_BUFF_S = 150.0
+DRAGON_PIT = (9866.0, 4414.0)
+BARON_PIT = (5007.0, 10471.0)
+PIT_NEAR_RADIUS = 2500.0
+OBJ_FAR_RADIUS = 5000.0
+OBJ_SPAWN_WINDOW_S = 60.0
 SIDES = ("blue", "red")
 STATE_AGGS = {
     "net_worth": "sum", "gold": "sum", "xp": "sum", "level_sum": "sum", "level_max": "max", "kills": "sum",
     "alive": "sum", "hp_pct_sum": "sum", "respawn_sum": "sum", "respawn_max": "max", "ults_ready": "sum",
+    "near_baron_raw": "sum", "near_dragon_raw": "sum",
+    "dead_or_far_baron_raw": "sum", "dead_or_far_dragon_raw": "sum",
+    "centroid_dist_mean": "mean", "centroid_dist_max": "max",
 }
 
 
@@ -54,15 +62,50 @@ def _cnt(times: np.ndarray, grid: np.ndarray) -> np.ndarray:
 
 
 def _state_features(states: pd.DataFrame, grid: np.ndarray) -> dict[str, np.ndarray]:
+    t_sec = states["t_seconds"].to_numpy()
+    side_arr = states["side"].to_numpy()
+    alive_bool = states["alive"].astype(bool).to_numpy()
+    alive_f = alive_bool.astype(float)
+    if "x_interp" in states.columns and "y_interp" in states.columns:
+        px = states["x_interp"].astype(float).fillna(0.0).to_numpy()
+        py = states["y_interp"].astype(float).fillna(0.0).to_numpy()
+    elif "x" in states.columns and "y" in states.columns:
+        px = states["x"].astype(float).fillna(0.0).to_numpy()
+        py = states["y"].astype(float).fillna(0.0).to_numpy()
+    else:
+        px = np.zeros(len(states), dtype=float)
+        py = np.zeros(len(states), dtype=float)
+
+    n_grid = len(grid)
+    t_idx = np.searchsorted(grid, t_sec)
+    s_idx = (side_arr == "red").astype(int)
+    grp = t_idx * 2 + s_idx
+    alive_cnt = np.bincount(grp, weights=alive_f, minlength=2 * n_grid)
+    cx = np.bincount(grp, weights=px * alive_f, minlength=2 * n_grid) / np.maximum(1.0, alive_cnt)
+    cy = np.bincount(grp, weights=py * alive_f, minlength=2 * n_grid) / np.maximum(1.0, alive_cnt)
+    d_cent = np.where(
+        alive_bool,
+        np.where(alive_cnt[grp] >= 2.0, np.hypot(px - cx[grp], py - cy[grp]), 0.0),
+        np.nan,
+    )
+    dist_baron = np.hypot(px - BARON_PIT[0], py - BARON_PIT[1])
+    dist_dragon = np.hypot(px - DRAGON_PIT[0], py - DRAGON_PIT[1])
+
     s = pd.DataFrame({
-        "t_seconds": states["t_seconds"].to_numpy(), "side": states["side"].to_numpy(),
+        "t_seconds": t_sec, "side": side_arr,
         "net_worth": states["net_worth"].astype(float).to_numpy(), "gold": states["gold"].astype(float).to_numpy(),
         "xp": states["xp"].astype(float).to_numpy(), "level_sum": states["level"].astype(float).to_numpy(),
         "level_max": states["level"].astype(float).to_numpy(), "kills": states["kills"].astype(float).to_numpy(),
-        "alive": states["alive"].astype(float).to_numpy(), "hp_pct_sum": states["hp_pct"].astype(float).to_numpy(),
+        "alive": alive_f, "hp_pct_sum": states["hp_pct"].astype(float).to_numpy(),
         "respawn_sum": states["respawn_clock"].astype(float).fillna(0.0).to_numpy(),
         "respawn_max": states["respawn_clock"].astype(float).fillna(0.0).to_numpy(),
         "ults_ready": states["ult_ready"].astype(float).to_numpy(),
+        "near_baron_raw": (alive_bool & (dist_baron <= PIT_NEAR_RADIUS)).astype(float),
+        "near_dragon_raw": (alive_bool & (dist_dragon <= PIT_NEAR_RADIUS)).astype(float),
+        "dead_or_far_baron_raw": ((~alive_bool) | (dist_baron > OBJ_FAR_RADIUS)).astype(float),
+        "dead_or_far_dragon_raw": ((~alive_bool) | (dist_dragon > OBJ_FAR_RADIUS)).astype(float),
+        "centroid_dist_mean": d_cent,
+        "centroid_dist_max": np.where(np.isnan(d_cent), 0.0, d_cent),
     })
     agg = s.groupby(["t_seconds", "side"], sort=True).agg(STATE_AGGS)
     out: dict[str, np.ndarray] = {}
@@ -192,6 +235,21 @@ def build_game_features(states: pd.DataFrame, objectives: pd.DataFrame, meta: pd
     e = _sorted_events(o, ("baron",), ("spawn", "kill"))
     f["next_baron_timer"] = _timer(e["t_seconds"].to_numpy(dtype=float), (e["action"] == "kill").to_numpy(), grid,
                                    1500.0, 360.0)
+
+    # causal positional features (Step E.1): active when objective is alive or spawns within 60 s
+    baron_window = (f["next_baron_timer"] <= OBJ_SPAWN_WINDOW_S).astype(float)
+    dragon_window = (f["next_dragon_timer"] <= OBJ_SPAWN_WINDOW_S).astype(float)
+    for side in SIDES:
+        f[f"{side}_players_near_baron"] = f.pop(f"{side}_near_baron_raw") * baron_window
+        f[f"{side}_players_near_dragon"] = f.pop(f"{side}_near_dragon_raw") * dragon_window
+        f[f"{side}_dead_or_far_baron"] = f.pop(f"{side}_dead_or_far_baron_raw") * baron_window
+        f[f"{side}_dead_or_far_dragon"] = f.pop(f"{side}_dead_or_far_dragon_raw") * dragon_window
+    f["baron_numbers_diff"] = f["blue_players_near_baron"] - f["red_players_near_baron"]
+    f["dragon_numbers_diff"] = f["blue_players_near_dragon"] - f["red_players_near_dragon"]
+    f["dead_or_far_baron_diff"] = f["blue_dead_or_far_baron"] - f["red_dead_or_far_baron"]
+    f["dead_or_far_dragon_diff"] = f["blue_dead_or_far_dragon"] - f["red_dead_or_far_dragon"]
+    f["centroid_dist_mean_diff"] = f["blue_centroid_dist_mean"] - f["red_centroid_dist_mean"]
+    f["centroid_dist_max_diff"] = f["blue_centroid_dist_max"] - f["red_centroid_dist_max"]
 
     out = pd.DataFrame(f)
     out.insert(0, "game_id", gid)
