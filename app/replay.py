@@ -1,0 +1,1549 @@
+"""Streamlit replay viewer (Tasks 2.1 + 2.2).
+
+Run: streamlit run app/replay.py
+Deep link: ?game_id=<uuid>&t=<seconds>   (optional series_id)
+
+Reads local parquet tables from artifacts/ (states_3s, events, objectives) and
+meta/games.csv. Nothing is written outside artifacts/.
+"""
+
+from __future__ import annotations
+
+import base64
+import bisect
+import functools
+import io
+import json
+import math
+import sys
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from urllib.parse import urlencode
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.image as mpimg  # noqa: E402
+import matplotlib.patheffects as patheffects  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from matplotlib.figure import Figure  # noqa: E402
+from matplotlib.patches import Circle, Rectangle  # noqa: E402
+
+from src.config import ARTIFACTS_DIR, get_data_dir  # noqa: E402
+
+MAP_MAX = 15000
+MAP_IMAGE_PATH = Path(__file__).resolve().parent / "assets" / "summoners_rift.png"
+GRID_S = 3
+KILL_WINDOW_S = 15
+MAX_WALK_SPEED_UPS = 600.0
+MAX_INTERP_GAP_S = 10.0
+CANVAS_SPEEDS: tuple[int, ...] = (1, 2, 4, 8)
+PLAYBACK_SPEEDS: tuple[int, ...] = (1, 2, 4, 5, 8, 10, 20)
+FOUNTAIN_POS: dict[str, tuple[float, float]] = {
+    "blue": (394.0, 461.0),
+    "red": (14340.0, 14391.0),
+}
+BLUE_COLOR = "#1f77b4"
+RED_COLOR = "#d62728"
+SIDE_COLOR = {"blue": BLUE_COLOR, "red": RED_COLOR}
+
+# Standard Summoner's Rift turret positions (checked against destroy-event
+# coordinates, e.g. red-turret-top-1 destroyed at ~(4109, 13972)).
+TOWER_POSITIONS: dict[str, tuple[float, float]] = {
+    "blue-turret-top-1": (981, 10441), "blue-turret-top-2": (1512, 6699), "blue-turret-top-3": (1169, 4287),
+    "blue-turret-mid-1": (5846, 6396), "blue-turret-mid-2": (5048, 4812), "blue-turret-mid-3": (3651, 3696),
+    "blue-turret-bot-1": (10504, 1029), "blue-turret-bot-2": (6919, 1483), "blue-turret-bot-3": (4281, 1253),
+    "blue-turret-base-1": (1748, 2270), "blue-turret-base-2": (2177, 1807),
+    "red-turret-top-1": (4318, 13875), "red-turret-top-2": (7943, 13411), "red-turret-top-3": (10481, 13650),
+    "red-turret-mid-1": (8955, 8510), "red-turret-mid-2": (9767, 10113), "red-turret-mid-3": (11134, 11207),
+    "red-turret-bot-1": (13866, 4505), "red-turret-bot-2": (13327, 8226), "red-turret-bot-3": (13624, 10572),
+    "red-turret-base-1": (12611, 13084), "red-turret-base-2": (13052, 12612),
+}
+DRAGON_PIT = (9866, 4414)
+BARON_PIT = (5007, 10471)
+
+
+# ---------------------------------------------------------------- helpers
+def fmt_time(t_seconds: float) -> str:
+    t = int(t_seconds)
+    return f"{t // 60:02d}:{t % 60:02d}"
+
+
+def build_deep_link_query(game_id: str, t_seconds: int, series_id: str | None = None) -> dict[str, str]:
+    q = {"game_id": str(game_id), "t": str(int(t_seconds))}
+    if series_id is not None:
+        q["series_id"] = str(series_id)
+    return q
+
+
+def deep_link_url(game_id: str, t_seconds: int, series_id: str | None = None) -> str:
+    return "?" + urlencode(build_deep_link_query(game_id, t_seconds, series_id))
+
+
+def _first(value: str | list[str] | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return str(value[0]) if value else None
+    return str(value)
+
+
+def snap_t(t: float, valid_t_values: Sequence[int]) -> int:
+    """Nearest valid grid timestamp (ties go to the earlier one)."""
+    if not len(valid_t_values):
+        return int(round(t))
+    return int(min(valid_t_values, key=lambda v: (abs(v - t), v)))
+
+
+def playback_step_and_interval(speed: int | float) -> tuple[int, float]:
+    """Return (step_seconds, interval_seconds) for a given playback speed multiplier.
+
+    Keeps the refresh interval >= 0.3s so matplotlib rendering stays smooth while
+    preserving exact real-time speed multipliers (1x, 2x, 5x, 10x, 20x).
+    """
+    spd = max(float(speed), 0.1)
+    min_interval = 0.3
+    raw_interval = GRID_S / spd
+    if raw_interval >= min_interval - 1e-9:
+        return GRID_S, round(raw_interval, 4)
+    n_steps = max(1, int(round((min_interval * spd) / GRID_S)))
+    step_s = n_steps * GRID_S
+    return step_s, round(step_s / spd, 4)
+
+
+def advance_playback_t(current_t: int, step_s: int, valid_t_values: Sequence[int]) -> tuple[int, bool]:
+    """Advance timestamp by step_s on valid_t_values; returns (next_t, still_playing)."""
+    if not len(valid_t_values):
+        return int(current_t + step_s), False
+    min_t, max_t = int(min(valid_t_values)), int(max(valid_t_values))
+    target = min(max(int(current_t) + int(step_s), min_t), max_t)
+    next_t = snap_t(target, valid_t_values)
+    if next_t <= current_t and current_t < max_t:
+        higher = [int(v) for v in valid_t_values if int(v) > current_t]
+        if higher:
+            next_t = higher[0]
+    return next_t, next_t < max_t
+
+
+def resolve_deep_link(
+    query_params: Mapping[str, str | list[str]],
+    available_games: list[dict],
+    valid_t_values: Sequence[int],
+) -> tuple[str, int]:
+    """Resolve (game_id, t_seconds) from URL query parameters.
+
+    game_id wins; else the first game of series_id; else the first available game.
+    t / t_seconds is snapped to the nearest value in valid_t_values (default: first).
+    """
+    if not available_games:
+        raise ValueError("no games available")
+    ids = [str(g["game_id"]) for g in available_games]
+    game_id = _first(query_params.get("game_id"))
+    if game_id not in ids:
+        game_id = None
+        series_id = _first(query_params.get("series_id"))
+        if series_id is not None:
+            cands = [g for g in available_games if str(g.get("series_id")) == series_id]
+            cands.sort(key=lambda g: int(g.get("game_number") or 0))
+            if cands:
+                game_id = str(cands[0]["game_id"])
+        if game_id is None:
+            game_id = ids[0]
+    raw_t = _first(query_params.get("t")) or _first(query_params.get("t_seconds"))
+    try:
+        t = float(raw_t) if raw_t is not None else None
+    except ValueError:
+        t = None
+    if t is None:
+        t_snapped = int(min(valid_t_values)) if len(valid_t_values) else 0
+    else:
+        t_snapped = snap_t(t, valid_t_values)
+    return game_id, t_snapped
+
+
+# ---------------------------------------------------------------- data loading
+def _data_dir() -> Path:
+    d = get_data_dir()
+    return d if d.is_absolute() else _ROOT / d
+
+
+def list_games(artifacts_dir: Path | None = None, data_dir: Path | None = None) -> list[dict]:
+    """Parsed LoL games (series with a states_3s parquet and a started game)."""
+    art = artifacts_dir or ARTIFACTS_DIR
+    meta = data_dir or _data_dir()
+    parsed = {p.stem for p in (art / "states_3s").glob("*.parquet")}
+    g = pd.read_csv(meta / "meta" / "games.csv", dtype=str)
+    g = g[(g["title"] == "lol") & g["series_id"].isin(parsed) & g["started_at"].notna()].copy()
+    g["gn"] = pd.to_numeric(g["game_number"], errors="coerce").fillna(0).astype(int)
+    g = g.sort_values(["started_at", "series_id", "gn"], ascending=[False, True, True])
+    out = []
+    for r in g.itertuples(index=False):
+        out.append({
+            "game_id": r.game_id, "series_id": r.series_id, "game_number": r.gn, "patch": r.patch,
+            "team1_id": r.team1_id, "team1_name": r.team1_name,
+            "team2_id": r.team2_id, "team2_name": r.team2_name,
+            "winner_team_id": r.winner_team_id, "started_at": r.started_at,
+            "label": f"{r.team1_name} vs {r.team2_name} | G{r.gn} | patch {r.patch} | series {r.series_id}",
+        })
+    return out
+
+
+def filter_games(games: list[dict], query: str) -> list[dict]:
+    q = query.strip().lower()
+    if not q:
+        return games
+    return [g for g in games if q in g["game_id"].lower() or q in str(g["series_id"]).lower()
+            or q in str(g["team1_name"]).lower() or q in str(g["team2_name"]).lower()]
+
+
+def load_game_tables(series_id: str, game_id: str, artifacts_dir: Path | None = None) -> dict[str, pd.DataFrame]:
+    art = artifacts_dir or ARTIFACTS_DIR
+    out: dict[str, pd.DataFrame] = {}
+    for name in ("states_3s", "events", "objectives"):
+        df = pd.read_parquet(art / name / f"{series_id}.parquet")
+        out[name] = df[df["game_id"] == game_id].reset_index(drop=True)
+    raw_path = art / "states" / f"{series_id}.parquet"
+    if raw_path.exists():
+        raw_df = pd.read_parquet(raw_path)
+        out["states"] = raw_df[raw_df["game_id"] == game_id].reset_index(drop=True)
+    else:
+        out["states"] = out["states_3s"].copy()
+    return out
+
+
+def player_table(states: pd.DataFrame) -> pd.DataFrame:
+    cols = ["player_id", "player_name", "champion", "role", "team_id", "side"]
+    return states.drop_duplicates("player_id")[cols].set_index("player_id")
+
+
+def team_sides(states: pd.DataFrame) -> dict[str, str]:
+    return states.drop_duplicates("team_id").set_index("team_id")["side"].to_dict()
+
+
+def state_slice(states: pd.DataFrame, t_seconds: int) -> pd.DataFrame:
+    return states[states["t_seconds"] == t_seconds].reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- kill log / objectives
+def build_kill_log(events: pd.DataFrame, states: pd.DataFrame, game_id: str, series_id: str | None = None) -> pd.DataFrame:
+    """One row per player-killed-player event."""
+    k = events[events["type"] == "player-killed-player"].sort_values("sequence_number")
+    pt = player_table(states)
+
+    def lab(pid: Any, col: str) -> str:
+        return str(pt.at[pid, col]) if pid in pt.index else "?"
+
+    rows = []
+    for r in k.itertuples(index=False):
+        t = int(r.t_seconds)
+        x = r.target_x if pd.notna(r.target_x) else r.x
+        y = r.target_y if pd.notna(r.target_y) else r.y
+        rows.append({
+            "t_seconds": t, "time": fmt_time(t),
+            "killer": f"{lab(r.actor_id, 'player_name')} ({lab(r.actor_id, 'champion')})",
+            "victim": f"{lab(r.target_id, 'player_name')} ({lab(r.target_id, 'champion')})",
+            "killer_label": f"{lab(r.actor_id, 'role').upper()}: {lab(r.actor_id, 'champion')}",
+            "victim_label": f"{lab(r.target_id, 'role').upper()}: {lab(r.target_id, 'champion')}",
+            "killer_id": r.actor_id, "victim_id": r.target_id,
+            "killer_side": lab(r.actor_id, "side"),
+            "x": x, "y": y,
+            "position": "?" if pd.isna(x) or pd.isna(y) else f"({int(x)}, {int(y)})",
+            "link": deep_link_url(game_id, t, series_id),
+        })
+    cols = ["t_seconds", "time", "killer", "victim", "killer_label", "victim_label", "killer_id", "victim_id",
+            "killer_side", "x", "y", "position", "link"]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def kills_near(kill_log: pd.DataFrame, t_seconds: int, window_s: int = KILL_WINDOW_S) -> pd.DataFrame:
+    return kill_log[(kill_log["t_seconds"] - t_seconds).abs() <= window_s].reset_index(drop=True)
+
+
+def towers_alive_at(objectives: pd.DataFrame, t_seconds: float) -> dict[str, bool]:
+    alive = {tid: True for tid in TOWER_POSITIONS}
+    d = objectives[(objectives["objective_family"] == "tower") & (objectives["action"] == "destroy")
+                   & (objectives["t_seconds"] <= t_seconds)]
+    for tid in d["objective_id"]:
+        alive[tid] = False
+    return alive
+
+
+def _next_spawn(obj: pd.DataFrame, family: str, t: float) -> dict[str, Any]:
+    f = obj[obj["objective_family"] == family]
+    spawns = f[f["action"] == "spawn"]["t_seconds"]
+    kills = f[f["action"] == "kill"]["t_seconds"]
+    ls = spawns[spawns <= t].max() if (spawns <= t).any() else None
+    lk = kills[kills <= t].max() if (kills <= t).any() else None
+    if ls is not None and (lk is None or lk < ls):
+        return {"status": "up", "seconds": float(t - ls)}
+    nxt = spawns[spawns > t]
+    if len(nxt):
+        return {"status": "spawns_in", "seconds": float(nxt.min() - t)}
+    return {"status": "none", "seconds": None}
+
+
+def objective_summary(objectives: pd.DataFrame, t_seconds: float, sides: Mapping[str, str],
+                      recent_s: int = 60) -> dict[str, Any]:
+    """Objective status at t. Counts are credited to the killing/destroying team's side."""
+    o = objectives[objectives["t_seconds"] <= t_seconds]
+
+    def per_side(family: str, action: str) -> dict[str, int]:
+        d = o[(o["objective_family"] == family) & (o["action"] == action)]
+        res = {"blue": 0, "red": 0}
+        for tid in d["team_id"].dropna():
+            s = sides.get(str(tid))
+            if s in res:
+                res[s] += 1
+        return res
+
+    drag = o[(o["objective_family"] == "dragon") & (o["action"] == "kill")]
+    dragon_types: dict[str, list[str]] = {"blue": [], "red": []}
+    for r in drag.itertuples(index=False):
+        s = sides.get(str(r.team_id))
+        if s in dragon_types:
+            dragon_types[s].append(str(r.objective_id))
+    recent = o[(o["action"] == "kill") & (o["t_seconds"] >= t_seconds - recent_s)]
+    return {
+        "t_seconds": t_seconds,
+        "dragons": per_side("dragon", "kill"),
+        "dragon_types": dragon_types,
+        "elder_dragons": per_side("elder_dragon", "kill"),
+        "grubs": per_side("grub", "kill"),
+        "heralds": per_side("herald", "kill"),
+        "barons": per_side("baron", "kill"),
+        "atakhans": per_side("atakhan", "kill"),
+        "towers": per_side("tower", "destroy"),
+        "inhibitors": per_side("inhibitor", "destroy"),
+        "next_dragon": _next_spawn(objectives, "dragon", t_seconds),
+        "next_baron": _next_spawn(objectives, "baron", t_seconds),
+        "recent_kills": [
+            {"t_seconds": int(r.t_seconds), "objective": f"{r.objective_family}:{r.objective_id}",
+             "side": sides.get(str(r.team_id), "?")}
+            for r in recent.itertuples(index=False)
+        ],
+    }
+
+
+def jump_targets(kill_log: pd.DataFrame, objectives: pd.DataFrame) -> list[tuple[str, int]]:
+    """(label, t_seconds) for every kill and objective kill/destroy in the game."""
+    items: list[tuple[int, str]] = []
+    for r in kill_log.itertuples(index=False):
+        items.append((r.t_seconds, f"{r.time} kill: {r.killer_label} -> {r.victim_label}"))
+    o = objectives[objectives["action"].isin(["kill", "destroy"]) & (objectives["objective_family"] != "plate")]
+    for r in o.itertuples(index=False):
+        items.append((int(r.t_seconds), f"{fmt_time(r.t_seconds)} {r.objective_family}: {r.objective_id} ({r.action})"))
+    items.sort()
+    return [(label, t) for t, label in items]
+
+
+# ---------------------------------------------------------------- rendering
+@functools.lru_cache(maxsize=1)
+def _load_map_image(path: str = str(MAP_IMAGE_PATH)) -> np.ndarray | None:
+    p = Path(path)
+    if p.exists():
+        return mpimg.imread(p)
+    return None
+
+
+def render_minimap_figure(
+    state_slice: pd.DataFrame,
+    kills_near_t: pd.DataFrame | None = None,
+    towers_alive: Mapping[str, bool] | None = None,
+    t_seconds: int | None = None,
+    show_player_names: bool = False,
+) -> Figure:
+    fig, ax = plt.subplots(figsize=(4.8, 4.8))
+    fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.92)
+    ax.set_xlim(0, MAP_MAX)
+    ax.set_ylim(0, MAP_MAX)
+    ax.set_aspect("equal")
+    ax.set_facecolor("#030a10")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    stroke = [patheffects.withStroke(linewidth=1.8, foreground="black")]
+
+    map_img = _load_map_image()
+    if map_img is not None:
+        ax.imshow(map_img, extent=(0, MAP_MAX, 0, MAP_MAX), origin="upper", zorder=1)
+        for (px, py), name in ((DRAGON_PIT, "Dragon"), (BARON_PIT, "Baron")):
+            ax.add_patch(Circle((px, py), 550, fc="none", ec="white", lw=0.9, alpha=0.65, zorder=2, clip_on=True))
+            ax.text(px, py - 850, name, color="white", ha="center", fontsize=6.5,
+                    path_effects=stroke, zorder=2, clip_on=True)
+    else:
+        lane_kw = dict(color="#8a8f6a", lw=7, alpha=0.5, solid_capstyle="round")
+        top_x, top_y = [1500, 1000, 1000, 2500, 13000], [2500, 4000, 13000, 14000, 14000]
+        ax.plot(top_x, top_y, **lane_kw)
+        ax.plot(top_y, top_x, **lane_kw)
+        ax.plot([2000, 14000], [2000, 14000], **lane_kw)
+        ax.plot([2500, 13500], [13500, 2500], color="#3b7ea1", lw=14, alpha=0.45)
+        for (px, py), name in ((DRAGON_PIT, "Dragon"), (BARON_PIT, "Baron")):
+            ax.add_patch(Circle((px, py), 650, fc="#3b7ea1", ec="white", alpha=0.6, clip_on=True))
+            ax.text(px, py - 950, name, color="white", ha="center", fontsize=6.5,
+                    path_effects=stroke, clip_on=True)
+
+    ax.add_patch(Rectangle((0, 0), MAP_MAX, MAP_MAX, fill=False, ec="white", lw=1.2, zorder=2))
+    ax.text(650, 650, "BLUE base", color="#6bb8ff", fontsize=7.5, fontweight="bold",
+            path_effects=stroke, zorder=3, clip_on=True)
+    ax.text(MAP_MAX - 650, MAP_MAX - 650, "RED base", color="#ff7b7b", fontsize=7.5, fontweight="bold",
+            ha="right", path_effects=stroke, zorder=3, clip_on=True)
+
+    if towers_alive is not None:
+        for side in ("blue", "red"):
+            pts = [
+                (tx, ty)
+                for tid, (tx, ty) in TOWER_POSITIONS.items()
+                if tid.startswith(side) and towers_alive.get(tid, True)
+            ]
+            if pts:
+                ax.scatter(
+                    [p[0] for p in pts],
+                    [p[1] for p in pts],
+                    marker="^",
+                    s=45,
+                    c=SIDE_COLOR[side],
+                    ec="white",
+                    lw=0.7,
+                    zorder=4,
+                )
+        dead_pts = [(tx, ty) for tid, (tx, ty) in TOWER_POSITIONS.items() if not towers_alive.get(tid, True)]
+        if dead_pts:
+            ax.scatter(
+                [p[0] for p in dead_pts],
+                [p[1] for p in dead_pts],
+                marker="x",
+                s=32,
+                c="#444444",
+                lw=1.0,
+                zorder=4,
+            )
+
+    if state_slice is not None and len(state_slice):
+        for r in state_slice.itertuples(index=False):
+            unknown = bool(r.position_unknown) or pd.isna(r.x) or pd.isna(r.y)
+            x = r.x_interp if unknown else r.x
+            y = r.y_interp if unknown else r.y
+            if pd.isna(x) or pd.isna(y):
+                continue
+            x = float(min(max(x, 250.0), MAP_MAX - 250.0))
+            y = float(min(max(y, 250.0), MAP_MAX - 250.0))
+            color = SIDE_COLOR.get(r.side, "gray")
+            dead = not bool(r.alive)
+            alpha = 0.35 if dead else (0.65 if unknown else 1.0)
+            if unknown:
+                ax.scatter([x], [y], marker="o", s=95, c=color, alpha=alpha, ec="white", lw=1.0, zorder=5)
+                ax.text(x, y, "?", color="white", ha="center", va="center", fontsize=7, fontweight="bold",
+                        path_effects=stroke, zorder=6, clip_on=True)
+            else:
+                ax.scatter([x], [y], marker="v" if dead else "o", s=95, c=color, alpha=alpha, ec="white",
+                           lw=1.0, zorder=5)
+            hp = 0.0 if dead else float(min(max(r.hp_pct, 0.0), 1.0))
+            bw, bh = 800.0, 150.0
+            near_top = y > MAP_MAX - 1100.0
+            bx = min(max(x - bw / 2.0, 150.0), MAP_MAX - bw - 150.0)
+            by = (y - 520.0) if near_top else (y + 360.0)
+            ax.add_patch(Rectangle((bx, by), bw, bh, fc="#222222", ec="black", lw=0.5, zorder=6, clip_on=True))
+            ax.add_patch(Rectangle((bx, by), bw * hp, bh, fc="#2ca02c" if hp >= 0.35 else "#d62728",
+                                   zorder=7, clip_on=True))
+            label = f"{r.player_name} ({r.champion})" if show_player_names else f"{str(r.role).upper()}: {r.champion}"
+            lx = min(max(x, 1400.0), MAP_MAX - 1400.0)
+            ly = (by - 70.0) if near_top else (by + bh + 60.0)
+            va = "top" if near_top else "bottom"
+            ax.text(lx, ly, label, color="white", fontsize=5.8, fontweight="bold", ha="center", va=va,
+                    zorder=8, alpha=max(alpha, 0.6), path_effects=stroke, clip_on=True)
+
+    if kills_near_t is not None and len(kills_near_t):
+        for r in kills_near_t.itertuples(index=False):
+            if pd.isna(r.x) or pd.isna(r.y):
+                continue
+            kx = float(min(max(r.x, 300.0), MAP_MAX - 300.0))
+            ky = float(min(max(r.y, 300.0), MAP_MAX - 300.0))
+            ax.scatter([kx], [ky], marker="X", s=115, c="#ffeb3b", ec="black", lw=0.9, zorder=9)
+            near_bottom = ky < 1000.0
+            klx = min(max(kx, 1700.0), MAP_MAX - 1700.0)
+            kly = (ky + 420.0) if near_bottom else (ky - 400.0)
+            kva = "bottom" if near_bottom else "top"
+            ax.text(klx, kly, f"{r.killer_label} \u2192 {r.victim_label}", color="#ffeb3b", fontsize=5.8,
+                    fontweight="bold", ha="center", va=kva, path_effects=stroke, zorder=10, clip_on=True)
+    if t_seconds is not None:
+        ax.set_title(f"t = {fmt_time(t_seconds)} ({t_seconds}s)", fontsize=9.5, family="monospace")
+    return fig
+
+
+def render_minimap_png(fig: Figure, dpi: int = 140) -> bytes:
+    """Serialize a minimap Figure to fixed-canvas PNG bytes so frames never shift."""
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------- raw-sample 60fps canvas replay
+@functools.lru_cache(maxsize=1)
+def _load_map_image_data_uri(path: str = str(MAP_IMAGE_PATH)) -> str:
+    p = Path(path)
+    if not p.exists():
+        return ""
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def prepare_player_samples(raw_states: pd.DataFrame) -> list[dict[str, Any]]:
+    """Build per-player sorted raw sample lists (~2s cadence) with death lock and fountain respawn snap.
+
+    - While a player is dead (`alive == False`), their coordinates stay locked at the death spot
+      so a dead player never glides.
+    - When a player respawns (`alive` transitions `False -> True`), any sample that still carries
+      the stale corpse coordinates (far from the team fountain) is snapped to `FOUNTAIN_POS[side]`.
+    """
+    if raw_states is None or raw_states.empty:
+        return []
+    role_order = {"top": 0, "jg": 1, "mid": 2, "bot": 3, "sup": 4}
+    side_order = {"blue": 0, "red": 1}
+    players: list[dict[str, Any]] = []
+
+    for pid, grp in raw_states.groupby("player_id", sort=False):
+        sub = grp.sort_values("t_seconds").reset_index(drop=True)
+        r0 = sub.iloc[0]
+        side = str(r0.get("side", "blue")).lower()
+        role = str(r0.get("role", "")).lower()
+        fx, fy = FOUNTAIN_POS.get(side, (394.0, 461.0))
+
+        samples: list[dict[str, Any]] = []
+        death_pos: tuple[float, float] | None = None
+        last_dead_raw: tuple[float, float] | None = None
+        last_valid_pos: tuple[float, float] = (fx, fy)
+
+        for r in sub.itertuples(index=False):
+            t_val = float(r.t_seconds)
+            rx = float(r.x) if pd.notna(r.x) else last_valid_pos[0]
+            ry = float(r.y) if pd.notna(r.y) else last_valid_pos[1]
+            alive = bool(r.alive)
+            if hasattr(r, "hp_pct") and pd.notna(getattr(r, "hp_pct")):
+                hp_pct = 0.0 if not alive else float(min(max(float(getattr(r, "hp_pct")), 0.0), 1.0))
+            else:
+                max_hp = float(getattr(r, "max_hp", 1.0) or 1.0)
+                hp = float(getattr(r, "hp", 0.0) or 0.0)
+                hp_pct = 0.0 if (not alive or max_hp <= 0.0) else float(min(max(hp / max_hp, 0.0), 1.0))
+
+            if not alive:
+                if death_pos is None:
+                    death_pos = (rx, ry)
+                last_dead_raw = (rx, ry)
+                x, y = death_pos
+            else:
+                if death_pos is not None and last_dead_raw is not None:
+                    dist_from_corpse = min(
+                        math.hypot(rx - death_pos[0], ry - death_pos[1]),
+                        math.hypot(rx - last_dead_raw[0], ry - last_dead_raw[1]),
+                    )
+                    dist_from_fountain = math.hypot(rx - fx, ry - fy)
+                    if dist_from_corpse < 250.0 and dist_from_fountain > 1500.0:
+                        x, y = fx, fy
+                    else:
+                        x, y = rx, ry
+                        death_pos = None
+                        last_dead_raw = None
+                else:
+                    x, y = rx, ry
+            last_valid_pos = (x, y)
+            samples.append({
+                "t": t_val,
+                "x": round(float(x), 1),
+                "y": round(float(y), 1),
+                "alive": alive,
+                "hp_pct": round(float(hp_pct), 4),
+                "level": int(getattr(r, "level", 1) or 1),
+                "gold": int(round(float(getattr(r, "gold", 0) or 0))),
+            })
+
+        players.append({
+            "player_id": str(pid),
+            "player_name": str(r0.get("player_name", pid)),
+            "champion": str(r0.get("champion", "?")),
+            "role": role,
+            "side": side,
+            "team_id": str(r0.get("team_id", "")),
+            "samples": samples,
+        })
+
+    players.sort(key=lambda p: (side_order.get(p["side"], 9), role_order.get(p["role"], 9), p["player_id"]))
+    return players
+
+
+def interpolate_player_at(
+    samples: Sequence[Mapping[str, Any]],
+    t: float,
+    max_speed_ups: float = MAX_WALK_SPEED_UPS,
+    max_gap_s: float = MAX_INTERP_GAP_S,
+) -> dict[str, Any]:
+    """Interpolate a player's state at continuous time `t` from prepared raw samples.
+
+    Rules:
+    - Dead (`not s0['alive']`): do not interpolate; stay grey at death spot `(s0['x'], s0['y'])`
+      until respawn sample `s1['t']`, where position snaps to fountain.
+    - Gap > 10 s (`dt > max_gap_s`): do not interpolate; hold `(s0['x'], s0['y'])` and mark
+      `position_unknown = True` (faded dot).
+    - Jump > 600 units/s (`dist / dt > max_speed_ups`, recall/teleport): do not interpolate;
+      hold `(s0['x'], s0['y'])` for `t < s1['t']` and snap to `(s1['x'], s1['y'])` at `t == s1['t']`.
+    - Otherwise: linearly interpolate `x`, `y`, and `hp_pct`.
+    """
+    if not samples:
+        return {
+            "t": float(t), "x": 0.0, "y": 0.0, "alive": False, "hp_pct": 0.0,
+            "level": 1, "gold": 0, "position_unknown": True, "mode": "unknown",
+        }
+    ts = [float(s["t"]) for s in samples]
+    if t <= ts[0]:
+        s0 = samples[0]
+        return {
+            "t": float(t), "x": float(s0["x"]), "y": float(s0["y"]),
+            "alive": bool(s0["alive"]), "hp_pct": float(s0["hp_pct"]),
+            "level": int(s0["level"]), "gold": int(s0["gold"]),
+            "position_unknown": False, "mode": "dead" if not s0["alive"] else "clamp",
+        }
+    if t >= ts[-1]:
+        s_last = samples[-1]
+        return {
+            "t": float(t), "x": float(s_last["x"]), "y": float(s_last["y"]),
+            "alive": bool(s_last["alive"]), "hp_pct": float(s_last["hp_pct"]),
+            "level": int(s_last["level"]), "gold": int(s_last["gold"]),
+            "position_unknown": False, "mode": "dead" if not s_last["alive"] else "clamp",
+        }
+
+    idx = bisect.bisect_right(ts, t) - 1
+    idx = max(0, min(idx, len(samples) - 2))
+    s0 = samples[idx]
+    s1 = samples[idx + 1]
+    t0, t1 = float(s0["t"]), float(s1["t"])
+
+    if abs(t - t1) <= 1e-6:
+        return {
+            "t": float(t), "x": float(s1["x"]), "y": float(s1["y"]),
+            "alive": bool(s1["alive"]), "hp_pct": float(s1["hp_pct"]),
+            "level": int(s1["level"]), "gold": int(s1["gold"]),
+            "position_unknown": False, "mode": "dead" if not s1["alive"] else "exact",
+        }
+
+    dt = t1 - t0
+    x0, y0 = float(s0["x"]), float(s0["y"])
+    x1, y1 = float(s1["x"]), float(s1["y"])
+    dist = math.hypot(x1 - x0, y1 - y0)
+    speed = (dist / dt) if dt > 0.0 else 0.0
+
+    if not bool(s0["alive"]):
+        return {
+            "t": float(t), "x": x0, "y": y0,
+            "alive": False, "hp_pct": 0.0,
+            "level": int(s0["level"]), "gold": int(s0["gold"]),
+            "position_unknown": False, "mode": "dead",
+        }
+
+    if dt > max_gap_s:
+        return {
+            "t": float(t), "x": x0, "y": y0,
+            "alive": bool(s0["alive"]), "hp_pct": float(s0["hp_pct"]),
+            "level": int(s0["level"]), "gold": int(s0["gold"]),
+            "position_unknown": True, "mode": "unknown",
+        }
+
+    if speed > max_speed_ups:
+        return {
+            "t": float(t), "x": x0, "y": y0,
+            "alive": bool(s0["alive"]), "hp_pct": float(s0["hp_pct"]),
+            "level": int(s0["level"]), "gold": int(s0["gold"]),
+            "position_unknown": False, "mode": "snap",
+        }
+
+    alpha = (t - t0) / dt if dt > 0.0 else 0.0
+    ix = x0 + alpha * (x1 - x0)
+    iy = y0 + alpha * (y1 - y0)
+    ihp = (
+        float(s0["hp_pct"]) + alpha * (float(s1["hp_pct"]) - float(s0["hp_pct"]))
+        if bool(s1["alive"])
+        else float(s0["hp_pct"])
+    )
+    return {
+        "t": float(t), "x": ix, "y": iy,
+        "alive": True, "hp_pct": float(min(max(ihp, 0.0), 1.0)),
+        "level": int(s0["level"]), "gold": int(s0["gold"]),
+        "position_unknown": False, "mode": "interp",
+    }
+
+
+def interpolate_frame(players: Sequence[Mapping[str, Any]], t: float) -> list[dict[str, Any]]:
+    """Interpolate all 10 players at continuous timestamp `t`."""
+    out: list[dict[str, Any]] = []
+    for p in players:
+        st = interpolate_player_at(p["samples"], t)
+        out.append({
+            "player_id": p["player_id"],
+            "player_name": p["player_name"],
+            "champion": p["champion"],
+            "role": p["role"],
+            "side": p["side"],
+            **st,
+        })
+    return out
+
+
+def build_replay_payload(
+    raw_states: pd.DataFrame,
+    events: pd.DataFrame,
+    objectives: pd.DataFrame,
+    game: Mapping[str, Any],
+    initial_t: float,
+) -> dict[str, Any]:
+    """Serialize one game's raw player samples (~2s), kills, and objectives for the 60fps canvas."""
+    players = prepare_player_samples(raw_states)
+    sides = team_sides(raw_states)
+    names = {str(game.get("team1_id")): str(game.get("team1_name")),
+             str(game.get("team2_id")): str(game.get("team2_name"))}
+    side_name = {s: names.get(tid, tid) for tid, s in sides.items()}
+
+    all_ts = [s["t"] for p in players for s in p["samples"]]
+    min_t = float(min(all_ts)) if all_ts else 0.0
+    max_t = float(max(all_ts)) if all_ts else 0.0
+    init_t = float(min(max(float(initial_t), min_t), max_t))
+
+    game_id = str(game.get("game_id", ""))
+    series_id = str(game.get("series_id", ""))
+    kill_log = build_kill_log(events, raw_states, game_id, series_id)
+    kills_list: list[dict[str, Any]] = []
+    for r in kill_log.itertuples(index=False):
+        if pd.isna(r.x) or pd.isna(r.y):
+            continue
+        kills_list.append({
+            "t": float(r.t_seconds),
+            "time": str(r.time),
+            "x": round(float(r.x), 1),
+            "y": round(float(r.y), 1),
+            "killer": str(r.killer),
+            "victim": str(r.victim),
+            "killer_label": str(r.killer_label),
+            "victim_label": str(r.victim_label),
+            "killer_side": str(r.killer_side),
+            "link": str(r.link),
+        })
+
+    destroy_times: dict[str, float] = {}
+    if objectives is not None and not objectives.empty:
+        tw_df = objectives[(objectives["objective_family"] == "tower") & (objectives["action"] == "destroy")]
+        for r in tw_df.itertuples(index=False):
+            tid = str(r.objective_id)
+            t_d = float(r.t_seconds)
+            if tid not in destroy_times or t_d < destroy_times[tid]:
+                destroy_times[tid] = t_d
+
+    towers_list: list[dict[str, Any]] = []
+    for tid, (tx, ty) in TOWER_POSITIONS.items():
+        side = tid.split("-")[0]
+        towers_list.append({
+            "id": tid,
+            "side": side,
+            "x": float(tx),
+            "y": float(ty),
+            "destroyed_at": destroy_times.get(tid),
+        })
+
+    obj_events: list[dict[str, Any]] = []
+    if objectives is not None and not objectives.empty:
+        for r in objectives.sort_values("t_seconds").itertuples(index=False):
+            team_side = sides.get(str(r.team_id)) if pd.notna(r.team_id) else None
+            obj_events.append({
+                "t": float(r.t_seconds),
+                "family": str(r.objective_family),
+                "id": str(r.objective_id),
+                "action": str(r.action),
+                "side": team_side,
+            })
+
+    return {
+        "game_id": game_id,
+        "series_id": series_id,
+        "patch": str(game.get("patch", "")),
+        "game_number": int(game.get("game_number", 1) or 1),
+        "min_t": min_t,
+        "max_t": max_t,
+        "initial_t": init_t,
+        "map_max": MAP_MAX,
+        "max_walk_speed_ups": MAX_WALK_SPEED_UPS,
+        "max_interp_gap_s": MAX_INTERP_GAP_S,
+        "kill_window_s": KILL_WINDOW_S,
+        "speeds": list(CANVAS_SPEEDS),
+        "fountains": {k: [v[0], v[1]] for k, v in FOUNTAIN_POS.items()},
+        "pits": {
+            "dragon": [float(DRAGON_PIT[0]), float(DRAGON_PIT[1])],
+            "baron": [float(BARON_PIT[0]), float(BARON_PIT[1])],
+        },
+        "teams": {
+            "blue": side_name.get("blue", "Blue"),
+            "red": side_name.get("red", "Red"),
+        },
+        "towers": towers_list,
+        "objectives": obj_events,
+        "kills": kills_list,
+        "players": players,
+    }
+
+
+def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | None = None) -> str:
+    """Build self-contained HTML5 canvas component (60fps requestAnimationFrame, no Streamlit reruns)."""
+    uri = _load_map_image_data_uri() if map_data_uri is None else map_data_uri
+    payload_json = json.dumps(payload, separators=(",", ":"))
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+  body {{ margin: 0; padding: 6px 4px; background: transparent; color: #e6edf3; overflow-x: hidden; }}
+  .toolbar {{
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: #111822; border: 1px solid #263244; border-radius: 8px;
+    padding: 8px 12px; margin-bottom: 10px;
+  }}
+  .btn {{
+    background: #1c2736; color: #e6edf3; border: 1px solid #34465e;
+    border-radius: 6px; padding: 5px 11px; font-size: 13px; font-weight: 600;
+    cursor: pointer; user-select: none;
+  }}
+  .btn:hover {{ background: #263549; }}
+  .btn.primary {{ background: #1f6feb; border-color: #388bfd; min-width: 82px; }}
+  .btn.primary:hover {{ background: #388bfd; }}
+  .btn.speed-active {{ background: #238636; border-color: #2ea043; color: #fff; }}
+  .scrubber-wrap {{ flex: 1; min-width: 180px; display: flex; align-items: center; gap: 8px; }}
+  #time-scrubber {{ width: 100%; accent-color: #388bfd; cursor: pointer; }}
+  .time-badge {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px; font-weight: 600; color: #f0f6fc; min-width: 175px; text-align: right;
+  }}
+  .main-grid {{
+    display: grid; grid-template-columns: 560px minmax(300px, 1fr); gap: 14px; align-items: start;
+  }}
+  @media (max-width: 920px) {{
+    .main-grid {{ grid-template-columns: 1fr; }}
+  }}
+  .canvas-card {{
+    background: #070d14; border: 1px solid #263244; border-radius: 8px; padding: 8px;
+    display: flex; flex-direction: column; align-items: center;
+  }}
+  #minimap-canvas {{
+    width: 540px; height: 540px; max-width: 100%; aspect-ratio: 1 / 1;
+    border-radius: 4px; display: block; background: #030a10;
+  }}
+  .interp-note {{
+    margin-top: 6px; font-size: 12px; color: #8b949e;
+    display: flex; justify-content: space-between; width: 100%; padding: 0 4px;
+  }}
+  .side-panel {{
+    display: flex; flex-direction: column; gap: 10px;
+  }}
+  .panel-card {{
+    background: #111822; border: 1px solid #263244; border-radius: 8px; padding: 10px 12px;
+  }}
+  .panel-title {{
+    font-size: 14px; font-weight: 700; margin: 0 0 6px 0; color: #f0f6fc;
+    display: flex; justify-content: space-between; align-items: center;
+  }}
+  table.stat-table {{
+    width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums;
+  }}
+  table.stat-table th, table.stat-table td {{
+    padding: 4px 6px; border-bottom: 1px solid #1f2a38; text-align: left; white-space: nowrap;
+  }}
+  table.stat-table th {{ color: #8b949e; font-weight: 600; }}
+  .timers-box {{
+    margin-top: 7px; font-size: 12px; line-height: 1.5; color: #c9d1d9;
+    font-variant-numeric: tabular-nums;
+  }}
+  .hp-mini {{
+    display: inline-block; width: 42px; height: 7px; background: #262c36;
+    border-radius: 3px; overflow: hidden; vertical-align: middle; margin-right: 4px;
+  }}
+  .hp-mini-fill {{ height: 100%; display: block; }}
+  .side-pill {{
+    display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 700;
+  }}
+  .side-blue {{ background: rgba(31, 119, 180, 0.25); color: #6bb8ff; border: 1px solid #1f77b4; }}
+  .side-red {{ background: rgba(214, 39, 40, 0.25); color: #ff7b7b; border: 1px solid #d62728; }}
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <button id="play-pause-btn" class="btn primary" type="button">\u25b6 Play</button>
+    <button id="step-b15" class="btn" type="button">-15s</button>
+    <button id="step-b3" class="btn" type="button">-3s</button>
+    <button id="step-f3" class="btn" type="button">+3s</button>
+    <button id="step-f15" class="btn" type="button">+15s</button>
+    <div id="speed-buttons" style="display:flex;gap:4px;">
+      <button class="btn speed-btn speed-active" data-speed="1" type="button">1x</button>
+      <button class="btn speed-btn" data-speed="2" type="button">2x</button>
+      <button class="btn speed-btn" data-speed="4" type="button">4x</button>
+      <button class="btn speed-btn" data-speed="8" type="button">8x</button>
+    </div>
+    <div class="scrubber-wrap">
+      <input id="time-scrubber" type="range" step="0.05" />
+    </div>
+    <div id="time-display" class="time-badge">00:00 (0.0s) | Paused</div>
+  </div>
+
+  <div class="main-grid">
+    <div class="canvas-card">
+      <canvas id="minimap-canvas" width="540" height="540"></canvas>
+      <div class="interp-note">
+        <span>Movement between samples is interpolated.</span>
+        <span id="deep-link-code" style="font-family:monospace;color:#6bb8ff;"></span>
+      </div>
+    </div>
+
+    <div class="side-panel">
+      <div class="panel-card">
+        <div class="panel-title">Objectives</div>
+        <table class="stat-table">
+          <thead>
+            <tr>
+              <th>Objective</th>
+              <th id="th-blue">Blue</th>
+              <th id="th-red">Red</th>
+            </tr>
+          </thead>
+          <tbody id="objectives-tbody"></tbody>
+        </table>
+        <div id="objective-timers" class="timers-box"></div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-title">Players</div>
+        <table class="stat-table">
+          <thead>
+            <tr>
+              <th>Role</th>
+              <th>Champion</th>
+              <th>Player</th>
+              <th>Side</th>
+              <th>Lv</th>
+              <th>HP</th>
+              <th>Gold</th>
+              <th>State</th>
+            </tr>
+          </thead>
+          <tbody id="players-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function() {{
+  const DATA = {payload_json};
+  const MAP_URI = "{uri}";
+  const MAP_MAX = DATA.map_max || 15000;
+  const MAX_SPEED_UPS = DATA.max_walk_speed_ups || 600.0;
+  const MAX_GAP_S = DATA.max_interp_gap_s || 10.0;
+  const KILL_WINDOW_S = DATA.kill_window_s || 15.0;
+
+  const canvas = document.getElementById("minimap-canvas");
+  const ctx = canvas.getContext("2d");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const CSS_SIZE = 540;
+  canvas.width = CSS_SIZE * dpr;
+  canvas.height = CSS_SIZE * dpr;
+  ctx.scale(dpr, dpr);
+
+  const playBtn = document.getElementById("play-pause-btn");
+  const scrubber = document.getElementById("time-scrubber");
+  const timeDisplay = document.getElementById("time-display");
+  const deepLinkCode = document.getElementById("deep-link-code");
+  const objTbody = document.getElementById("objectives-tbody");
+  const objTimers = document.getElementById("objective-timers");
+  const playersTbody = document.getElementById("players-tbody");
+
+  document.getElementById("th-blue").textContent = "Blue (" + DATA.teams.blue + ")";
+  document.getElementById("th-red").textContent = "Red (" + DATA.teams.red + ")";
+
+  scrubber.min = String(DATA.min_t);
+  scrubber.max = String(DATA.max_t);
+  scrubber.value = String(DATA.initial_t);
+
+  const state = {{
+    currentT: Number(DATA.initial_t),
+    isPlaying: false,
+    speed: 1,
+    lastRafTs: null,
+    lastDomUpdateTs: 0,
+    fps: 60,
+    frameCount: 0,
+    lastFramePlayers: [],
+  }};
+  window.__replayState = state;
+  window.__replayData = DATA;
+
+  const mapImg = new Image();
+  let mapLoaded = false;
+  if (MAP_URI) {{
+    mapImg.onload = function() {{ mapLoaded = true; renderFrame(true); }};
+    mapImg.src = MAP_URI;
+  }}
+
+  function fmtTime(sec) {{
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+  }}
+
+  function toCanvasX(wx) {{ return (wx / MAP_MAX) * CSS_SIZE; }}
+  function toCanvasY(wy) {{ return ((MAP_MAX - wy) / MAP_MAX) * CSS_SIZE; }}
+
+  function interpolatePlayerAt(samples, t) {{
+    if (!samples || samples.length === 0) {{
+      return {{ t: t, x: 0, y: 0, alive: false, hp_pct: 0, level: 1, gold: 0, position_unknown: true, mode: "unknown" }};
+    }}
+    const n = samples.length;
+    if (t <= samples[0].t) {{
+      const s0 = samples[0];
+      return {{
+        t: t, x: s0.x, y: s0.y, alive: s0.alive, hp_pct: s0.hp_pct,
+        level: s0.level, gold: s0.gold, position_unknown: false,
+        mode: s0.alive ? "clamp" : "dead"
+      }};
+    }}
+    if (t >= samples[n - 1].t) {{
+      const sl = samples[n - 1];
+      return {{
+        t: t, x: sl.x, y: sl.y, alive: sl.alive, hp_pct: sl.hp_pct,
+        level: sl.level, gold: sl.gold, position_unknown: false,
+        mode: sl.alive ? "clamp" : "dead"
+      }};
+    }}
+    let lo = 0, hi = n - 1;
+    while (lo + 1 < hi) {{
+      const mid = (lo + hi) >> 1;
+      if (samples[mid].t <= t) lo = mid;
+      else hi = mid;
+    }}
+    const s0 = samples[lo];
+    const s1 = samples[lo + 1];
+    if (Math.abs(t - s1.t) <= 1e-6) {{
+      return {{
+        t: t, x: s1.x, y: s1.y, alive: s1.alive, hp_pct: s1.hp_pct,
+        level: s1.level, gold: s1.gold, position_unknown: false,
+        mode: s1.alive ? "exact" : "dead"
+      }};
+    }}
+    const dt = s1.t - s0.t;
+    const dx = s1.x - s0.x;
+    const dy = s1.y - s0.y;
+    const dist = Math.hypot(dx, dy);
+    const speed = dt > 0 ? (dist / dt) : 0;
+
+    // 1. Dead player: stay grey at death spot, never glide; snaps to fountain at s1.t when s1.alive is true
+    if (!s0.alive) {{
+      return {{
+        t: t, x: s0.x, y: s0.y, alive: false, hp_pct: 0.0,
+        level: s0.level, gold: s0.gold, position_unknown: false, mode: "dead"
+      }};
+    }}
+    // 2. Gap > 10 s: do not interpolate; fade dot to indicate position is unknown
+    if (dt > MAX_GAP_S) {{
+      return {{
+        t: t, x: s0.x, y: s0.y, alive: s0.alive, hp_pct: s0.hp_pct,
+        level: s0.level, gold: s0.gold, position_unknown: true, mode: "unknown"
+      }};
+    }}
+    // 3. Jump > 600 units/s (recall or teleport): hold position and snap at s1.t
+    if (speed > MAX_SPEED_UPS) {{
+      return {{
+        t: t, x: s0.x, y: s0.y, alive: s0.alive, hp_pct: s0.hp_pct,
+        level: s0.level, gold: s0.gold, position_unknown: false, mode: "snap"
+      }};
+    }}
+    // 4. Normal walking movement: linear interpolation
+    const alpha = dt > 0 ? ((t - s0.t) / dt) : 0.0;
+    const ix = s0.x + alpha * dx;
+    const iy = s0.y + alpha * dy;
+    const ihp = s1.alive ? (s0.hp_pct + alpha * (s1.hp_pct - s0.hp_pct)) : s0.hp_pct;
+    return {{
+      t: t, x: ix, y: iy, alive: true, hp_pct: Math.max(0, Math.min(1, ihp)),
+      level: s0.level, gold: s0.gold, position_unknown: false, mode: "interp"
+    }};
+  }}
+  window.__interpolatePlayerAt = interpolatePlayerAt;
+
+  // Build static table rows once so DOM nodes never unmount or fade
+  const objDefs = [
+    ["Dragons", "dragon", "kill"],
+    ["Void Grubs", "grub", "kill"],
+    ["Herald", "herald", "kill"],
+    ["Baron", "baron", "kill"],
+    ["Atakhan", "atakhan", "kill"],
+    ["Towers destroyed", "tower", "destroy"],
+    ["Inhibitors destroyed", "inhibitor", "destroy"],
+  ];
+  const objCells = objDefs.map(function(def) {{
+    const tr = document.createElement("tr");
+    const tdName = document.createElement("td");
+    const tdBlue = document.createElement("td");
+    const tdRed = document.createElement("td");
+    tdName.textContent = def[0];
+    tr.appendChild(tdName);
+    tr.appendChild(tdBlue);
+    tr.appendChild(tdRed);
+    objTbody.appendChild(tr);
+    return {{ family: def[1], action: def[2], blueCell: tdBlue, redCell: tdRed }};
+  }});
+
+  const playerRows = DATA.players.map(function(p) {{
+    const tr = document.createElement("tr");
+    const tdRole = document.createElement("td");
+    const tdChamp = document.createElement("td");
+    const tdName = document.createElement("td");
+    const tdSide = document.createElement("td");
+    const tdLv = document.createElement("td");
+    const tdHp = document.createElement("td");
+    const tdGold = document.createElement("td");
+    const tdState = document.createElement("td");
+
+    tdRole.textContent = p.role.toUpperCase();
+    tdChamp.textContent = p.champion;
+    tdChamp.style.fontWeight = "600";
+    tdName.textContent = p.player_name;
+    const pill = document.createElement("span");
+    pill.className = "side-pill " + (p.side === "blue" ? "side-blue" : "side-red");
+    pill.textContent = p.side;
+    tdSide.appendChild(pill);
+
+    const hpBar = document.createElement("span");
+    hpBar.className = "hp-mini";
+    const hpFill = document.createElement("span");
+    hpFill.className = "hp-mini-fill";
+    hpBar.appendChild(hpFill);
+    const hpTxt = document.createElement("span");
+    tdHp.appendChild(hpBar);
+    tdHp.appendChild(hpTxt);
+
+    tr.appendChild(tdRole);
+    tr.appendChild(tdChamp);
+    tr.appendChild(tdName);
+    tr.appendChild(tdSide);
+    tr.appendChild(tdLv);
+    tr.appendChild(tdHp);
+    tr.appendChild(tdGold);
+    tr.appendChild(tdState);
+    playersTbody.appendChild(tr);
+    return {{ lv: tdLv, hpFill: hpFill, hpTxt: hpTxt, gold: tdGold, state: tdState }};
+  }});
+
+  function nextSpawnStatus(family, t) {{
+    let lastSpawn = null, lastKill = null, nextSpawn = null;
+    for (let i = 0; i < DATA.objectives.length; i++) {{
+      const e = DATA.objectives[i];
+      if (e.family !== family) continue;
+      if (e.action === "spawn") {{
+        if (e.t <= t) {{
+          if (lastSpawn === null || e.t > lastSpawn) lastSpawn = e.t;
+        }} else {{
+          if (nextSpawn === null || e.t < nextSpawn) nextSpawn = e.t;
+        }}
+      }} else if (e.action === "kill" && e.t <= t) {{
+        if (lastKill === null || e.t > lastKill) lastKill = e.t;
+      }}
+    }}
+    if (lastSpawn !== null && (lastKill === null || lastKill < lastSpawn)) {{
+      return "UP for " + fmtTime(t - lastSpawn);
+    }}
+    if (nextSpawn !== null) {{
+      return "spawns in " + fmtTime(nextSpawn - t);
+    }}
+    return "no more spawns";
+  }}
+
+  function drawStrokedText(text, x, y, fillStyle, font, align, baseline) {{
+    ctx.save();
+    ctx.font = font;
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = baseline || "middle";
+    ctx.lineWidth = 3.0;
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.92)";
+    ctx.lineJoin = "round";
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = fillStyle;
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }}
+
+  function renderFrame(forceDom) {{
+    const t = state.currentT;
+    ctx.clearRect(0, 0, CSS_SIZE, CSS_SIZE);
+    ctx.fillStyle = "#030a10";
+    ctx.fillRect(0, 0, CSS_SIZE, CSS_SIZE);
+
+    if (mapLoaded) {{
+      ctx.drawImage(mapImg, 0, 0, CSS_SIZE, CSS_SIZE);
+    }} else {{
+      ctx.strokeStyle = "#3b7ea1";
+      ctx.lineWidth = 10;
+      ctx.beginPath();
+      ctx.moveTo(toCanvasX(2500), toCanvasY(13500));
+      ctx.lineTo(toCanvasX(13500), toCanvasY(2500));
+      ctx.stroke();
+    }}
+
+    ctx.strokeStyle = "rgba(255,255,255,0.75)";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(0.75, 0.75, CSS_SIZE - 1.5, CSS_SIZE - 1.5);
+
+    // Pits
+    [["Dragon", DATA.pits.dragon], ["Baron", DATA.pits.baron]].forEach(function(item) {{
+      const name = item[0], pt = item[1];
+      const cx = toCanvasX(pt[0]), cy = toCanvasY(pt[1]);
+      ctx.save();
+      ctx.strokeStyle = "rgba(255,255,255,0.65)";
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, (550 / MAP_MAX) * CSS_SIZE, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      drawStrokedText(name, cx, cy + 24, "#ffffff", "600 10px sans-serif", "center", "top");
+    }});
+
+    drawStrokedText("BLUE base", toCanvasX(650), toCanvasY(650), "#6bb8ff", "700 11px sans-serif", "left", "bottom");
+    drawStrokedText("RED base", toCanvasX(MAP_MAX - 650), toCanvasY(MAP_MAX - 650), "#ff7b7b", "700 11px sans-serif", "right", "top");
+
+    // Towers
+    for (let i = 0; i < DATA.towers.length; i++) {{
+      const tw = DATA.towers[i];
+      const cx = toCanvasX(tw.x), cy = toCanvasY(tw.y);
+      const alive = (tw.destroyed_at === null || tw.destroyed_at === undefined || tw.destroyed_at > t);
+      ctx.save();
+      if (alive) {{
+        ctx.fillStyle = tw.side === "blue" ? "#1f77b4" : "#d62728";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - 5);
+        ctx.lineTo(cx - 4.5, cy + 4);
+        ctx.lineTo(cx + 4.5, cy + 4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }} else {{
+        ctx.strokeStyle = "#555555";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(cx - 3.5, cy - 3.5);
+        ctx.lineTo(cx + 3.5, cy + 3.5);
+        ctx.moveTo(cx + 3.5, cy - 3.5);
+        ctx.lineTo(cx - 3.5, cy + 3.5);
+        ctx.stroke();
+      }}
+      ctx.restore();
+    }}
+
+    // Players
+    const framePlayers = [];
+    for (let i = 0; i < DATA.players.length; i++) {{
+      const p = DATA.players[i];
+      const st = interpolatePlayerAt(p.samples, t);
+      framePlayers.push({{ player_id: p.player_id, role: p.role, champion: p.champion, side: p.side, state: st }});
+
+      const wx = Math.max(250, Math.min(MAP_MAX - 250, st.x));
+      const wy = Math.max(250, Math.min(MAP_MAX - 250, st.y));
+      const cx = toCanvasX(wx);
+      const cy = toCanvasY(wy);
+      const isDead = !st.alive;
+      const isUnknown = Boolean(st.position_unknown);
+      const alpha = isDead ? 0.50 : (isUnknown ? 0.35 : 1.0);
+      const dotColor = isDead ? "#7a828e" : (p.side === "blue" ? "#1f77b4" : "#d62728");
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = dotColor;
+      ctx.strokeStyle = isDead ? "#cccccc" : "#ffffff";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, isDead ? 6.0 : 7.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      if (isDead) {{
+        drawStrokedText("\u00d7", cx, cy, "#e6edf3", "700 10px sans-serif", "center", "middle");
+      }} else if (isUnknown) {{
+        drawStrokedText("?", cx, cy, "#ffffff", "700 10px sans-serif", "center", "middle");
+      }}
+
+      // HP bar & label (flipped below dot if near top border)
+      const nearTop = cy < 32;
+      const bw = 30, bh = 5;
+      const bx = Math.max(4, Math.min(CSS_SIZE - bw - 4, cx - bw / 2));
+      const by = nearTop ? (cy + 10) : (cy - 15);
+      ctx.save();
+      ctx.globalAlpha = Math.max(alpha, 0.55);
+      ctx.fillStyle = "#1c2128";
+      ctx.strokeStyle = "#000000";
+      ctx.lineWidth = 0.8;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeRect(bx, by, bw, bh);
+      const hp = isDead ? 0 : Math.max(0, Math.min(1, st.hp_pct));
+      ctx.fillStyle = hp >= 0.35 ? "#2ea043" : "#f85149";
+      ctx.fillRect(bx, by, bw * hp, bh);
+      ctx.restore();
+
+      const label = p.role.toUpperCase() + ": " + p.champion;
+      const lx = Math.max(38, Math.min(CSS_SIZE - 38, cx));
+      const ly = nearTop ? (by + bh + 2) : (by - 2);
+      const baseline = nearTop ? "top" : "bottom";
+      ctx.save();
+      ctx.globalAlpha = Math.max(alpha, 0.65);
+      drawStrokedText(label, lx, ly, "#ffffff", "700 9.5px sans-serif", "center", baseline);
+      ctx.restore();
+    }}
+    state.lastFramePlayers = framePlayers;
+
+    // Kill markers within +/-15 s
+    for (let i = 0; i < DATA.kills.length; i++) {{
+      const k = DATA.kills[i];
+      if (Math.abs(k.t - t) > KILL_WINDOW_S) continue;
+      const kx = toCanvasX(Math.max(300, Math.min(MAP_MAX - 300, k.x)));
+      const ky = toCanvasY(Math.max(300, Math.min(MAP_MAX - 300, k.y)));
+      ctx.save();
+      ctx.strokeStyle = "#000000";
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(kx - 5.5, ky - 5.5); ctx.lineTo(kx + 5.5, ky + 5.5);
+      ctx.moveTo(kx + 5.5, ky - 5.5); ctx.lineTo(kx - 5.5, ky + 5.5);
+      ctx.stroke();
+      ctx.strokeStyle = "#ffeb3b";
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(kx - 5.5, ky - 5.5); ctx.lineTo(kx + 5.5, ky + 5.5);
+      ctx.moveTo(kx + 5.5, ky - 5.5); ctx.lineTo(kx - 5.5, ky + 5.5);
+      ctx.stroke();
+      ctx.restore();
+
+      const klx = Math.max(58, Math.min(CSS_SIZE - 58, kx));
+      const nearBottom = ky > CSS_SIZE - 26;
+      const kly = nearBottom ? (ky - 9) : (ky + 9);
+      drawStrokedText(
+        k.killer_label + " \u2192 " + k.victim_label,
+        klx, kly, "#ffeb3b", "700 9.5px sans-serif", "center",
+        nearBottom ? "bottom" : "top"
+      );
+    }}
+
+    const nowMs = performance.now();
+    if (forceDom || (nowMs - state.lastDomUpdateTs >= 90)) {{
+      state.lastDomUpdateTs = nowMs;
+      scrubber.value = String(t.toFixed(2));
+      const modeStr = state.isPlaying ? ("Playing " + state.speed + "x") : "Paused";
+      timeDisplay.textContent = fmtTime(t) + " (" + t.toFixed(1) + "s) | " + modeStr;
+      deepLinkCode.textContent = "?game_id=" + DATA.game_id + "&t=" + Math.round(t);
+
+      // Update Objectives table in-place
+      for (let i = 0; i < objCells.length; i++) {{
+        const row = objCells[i];
+        let bCount = 0, rCount = 0;
+        for (let j = 0; j < DATA.objectives.length; j++) {{
+          const e = DATA.objectives[j];
+          if (e.t <= t && e.family === row.family && e.action === row.action) {{
+            if (e.side === "blue") bCount++;
+            else if (e.side === "red") rCount++;
+          }}
+        }}
+        row.blueCell.textContent = String(bCount);
+        row.redCell.textContent = String(rCount);
+      }}
+
+      const recent = [];
+      for (let j = 0; j < DATA.objectives.length; j++) {{
+        const e = DATA.objectives[j];
+        if (e.action === "kill" && e.t <= t && e.t >= t - 60) {{
+          recent.push(fmtTime(e.t) + " " + e.id + " (" + (e.side || "?") + ")");
+        }}
+      }}
+      objTimers.innerHTML =
+        "<div><b>Dragon:</b> " + nextSpawnStatus("dragon", t) + "</div>" +
+        "<div><b>Baron:</b> " + nextSpawnStatus("baron", t) + "</div>" +
+        "<div><b>Recent (60 s):</b> " + (recent.length ? recent.join(", ") : "none") + "</div>";
+
+      // Update Players table in-place
+      for (let i = 0; i < framePlayers.length; i++) {{
+        const fp = framePlayers[i].state;
+        const pr = playerRows[i];
+        const hpPct = Math.round(fp.hp_pct * 100);
+        pr.lv.textContent = String(fp.level);
+        pr.hpFill.style.width = hpPct + "%";
+        pr.hpFill.style.background = hpPct >= 35 ? "#2ea043" : "#f85149";
+        pr.hpTxt.textContent = hpPct + "%";
+        pr.gold.textContent = fp.gold.toLocaleString();
+        pr.state.textContent = !fp.alive ? "Dead" : (fp.position_unknown ? "Unknown (>10s)" : "Alive");
+        pr.state.style.color = !fp.alive ? "#f85149" : (fp.position_unknown ? "#d29922" : "#3fb950");
+      }}
+    }}
+  }}
+
+  function setPlaying(playing) {{
+    state.isPlaying = Boolean(playing);
+    state.lastRafTs = null;
+    playBtn.textContent = state.isPlaying ? "\u23f8 Pause" : "\u25b6 Play";
+    renderFrame(true);
+  }}
+
+  playBtn.addEventListener("click", function() {{
+    if (!state.isPlaying && state.currentT >= DATA.max_t) {{
+      state.currentT = DATA.min_t;
+    }}
+    setPlaying(!state.isPlaying);
+  }});
+
+  function stepBy(delta) {{
+    state.currentT = Math.max(DATA.min_t, Math.min(DATA.max_t, state.currentT + delta));
+    renderFrame(true);
+  }}
+  document.getElementById("step-b15").addEventListener("click", function() {{ stepBy(-15); }});
+  document.getElementById("step-b3").addEventListener("click", function() {{ stepBy(-3); }});
+  document.getElementById("step-f3").addEventListener("click", function() {{ stepBy(3); }});
+  document.getElementById("step-f15").addEventListener("click", function() {{ stepBy(15); }});
+
+  const speedBtns = document.querySelectorAll(".speed-btn");
+  speedBtns.forEach(function(btn) {{
+    btn.addEventListener("click", function() {{
+      state.speed = Number(btn.getAttribute("data-speed")) || 1;
+      speedBtns.forEach(function(b) {{ b.classList.remove("speed-active"); }});
+      btn.classList.add("speed-active");
+      renderFrame(true);
+    }});
+  }});
+
+  scrubber.addEventListener("input", function() {{
+    state.currentT = Math.max(DATA.min_t, Math.min(DATA.max_t, Number(scrubber.value)));
+    renderFrame(true);
+  }});
+
+  function tick(ts) {{
+    state.frameCount++;
+    if (state.isPlaying) {{
+      if (state.lastRafTs !== null) {{
+        const dtSec = Math.min(0.1, (ts - state.lastRafTs) / 1000.0);
+        if (dtSec > 0) state.fps = Math.round(1.0 / dtSec);
+        state.currentT += dtSec * state.speed;
+        if (state.currentT >= DATA.max_t) {{
+          state.currentT = DATA.max_t;
+          setPlaying(false);
+        }}
+      }}
+      state.lastRafTs = ts;
+      renderFrame(false);
+    }}
+    requestAnimationFrame(tick);
+  }}
+  window.__replayTick = tick;
+
+  renderFrame(true);
+  requestAnimationFrame(tick);
+}})();
+</script>
+</body>
+</html>"""
+
+
+# ---------------------------------------------------------------- streamlit page
+def main() -> None:
+    import streamlit as st
+    import streamlit.components.v1 as components
+
+    st.set_page_config(page_title="LoL replay viewer", layout="wide")
+    st.title("LoL replay viewer")
+
+    @st.cache_data(show_spinner=False)
+    def _games() -> list[dict]:
+        return list_games()
+
+    @st.cache_data(show_spinner=False)
+    def _tables_v2(series_id: str, game_id: str) -> dict[str, pd.DataFrame]:
+        return load_game_tables(series_id, game_id)
+
+    def _get_tables(series_id: str, game_id: str) -> dict[str, pd.DataFrame]:
+        tb = _tables_v2(series_id, game_id)
+        if "states" not in tb:
+            tb = load_game_tables(series_id, game_id)
+        return tb
+
+    games = _games()
+    if not games:
+        st.error("No parsed games found in artifacts/. Run the parser first.")
+        return
+    by_id = {g["game_id"]: g for g in games}
+
+    if "initialised" not in st.session_state:
+        gid0, _ = resolve_deep_link(st.query_params, games, [])
+        g0 = by_id[gid0]
+        tb = _get_tables(g0["series_id"], gid0)
+        raw0 = tb["states"]
+        min_t0 = int(raw0["t_seconds"].min())
+        max_t0 = int(raw0["t_seconds"].max())
+        gid0, t0 = resolve_deep_link(st.query_params, games, range(min_t0, max_t0 + 1))
+        st.session_state["game_choice"] = gid0
+        st.session_state["t_slider"] = t0
+        st.session_state["last_game"] = gid0
+        st.session_state["initialised"] = True
+
+    search = st.sidebar.text_input("Search team name, series id or game_id", key="search")
+    cur = st.session_state["game_choice"]
+    options = [g["game_id"] for g in filter_games(games, search)]
+    if cur not in options:
+        options.insert(0, cur)
+    game_id = st.sidebar.selectbox("Game", options, key="game_choice", format_func=lambda i: by_id[i]["label"])
+    game = by_id[game_id]
+    series_id = game["series_id"]
+    tables = _get_tables(series_id, game_id)
+    raw_states, events, objectives = tables["states"], tables["events"], tables["objectives"]
+    min_t, max_t = int(raw_states["t_seconds"].min()), int(raw_states["t_seconds"].max())
+    if st.session_state.get("last_game") != game_id:
+        st.session_state["t_slider"] = min_t
+        st.session_state["last_game"] = game_id
+    initial_t = int(min(max(int(st.session_state.get("t_slider", min_t)), min_t), max_t))
+    st.session_state["t_slider"] = initial_t
+
+    sides = team_sides(raw_states)
+    names = {game["team1_id"]: game["team1_name"], game["team2_id"]: game["team2_name"]}
+    side_name = {s: names.get(t, t) for t, s in sides.items()}
+    kill_log = build_kill_log(events, raw_states, game_id, series_id)
+    targets = jump_targets(kill_log, objectives)
+
+    jump_map = {label: t for label, t in targets}
+
+    def _jump() -> None:
+        label = st.session_state.get("jump")
+        if label in jump_map:
+            st.session_state["t_slider"] = int(min(max(int(jump_map[label]), min_t), max_t))
+
+    st.sidebar.caption(f"Patch {game['patch']} | game {game['game_number']} | "
+                       f"blue: {side_name.get('blue')} | red: {side_name.get('red')}")
+    st.sidebar.selectbox("Jump to kill / objective", [label for label, _ in targets], index=None,
+                         key="jump", on_change=_jump, placeholder="Pick an event...")
+
+    st.query_params.update(build_deep_link_query(game_id, initial_t, series_id))
+    st.caption("Movement between samples is interpolated.")
+
+    payload = build_replay_payload(raw_states, events, objectives, game, initial_t=initial_t)
+    html_component = build_replay_component_html(payload)
+    components.html(html_component, height=650, scrolling=False)
+
+    st.subheader("Kill log")
+    q = st.text_input("Filter kill log (player / champion / MM:SS)", key="kill_filter").strip().lower()
+    kl = kill_log
+    if q:
+        kl = kl[kl.apply(lambda r: q in f"{r['killer']} {r['victim']} {r['time']} {r['t_seconds']}".lower(), axis=1)]
+    st.dataframe(kl[["time", "t_seconds", "killer", "victim", "position", "link"]], hide_index=True,
+                 column_config={"link": st.column_config.LinkColumn("deep link")})
+
+
+if __name__ == "__main__":
+    main()

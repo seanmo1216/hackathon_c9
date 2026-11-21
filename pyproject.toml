@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hackathon-c9"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "pandas",
+    "polars",
+    "pyarrow",
+    "zstandard",
+    "lightgbm",
+    "xgboost",
+    "scikit-learn",
+    "shap",
+    "pymc",
+    "hdbscan",
+    "matplotlib",
+    "streamlit",
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

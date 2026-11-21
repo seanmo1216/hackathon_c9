@@ -1,0 +1,399 @@
+"""Win-probability model: monotonic LightGBM + isotonic calibration, GroupKFold by game_id.
+
+Run: python -m src.wp_model [--games N | --series 2754338 2754505 3011399] [--out DIR]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import pickle
+from pathlib import Path
+
+import lightgbm as lgb
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from sklearn.isotonic import IsotonicRegression  # noqa: E402
+from sklearn.linear_model import LogisticRegression  # noqa: E402
+from sklearn.metrics import (  # noqa: E402
+    accuracy_score,
+    brier_score_loss,
+    log_loss,
+    roc_auc_score,
+)
+from sklearn.model_selection import GroupKFold, StratifiedGroupKFold  # noqa: E402
+from sklearn.pipeline import make_pipeline  # noqa: E402
+from sklearn.preprocessing import StandardScaler  # noqa: E402
+
+from src.config import ARTIFACTS_DIR  # noqa: E402
+
+SEED = 42
+FEATURES_PATH = ARTIFACTS_DIR / "wp_features.parquet"
+OUT_DIR = ARTIFACTS_DIR / "wp_model"
+TOLERANCE = 0.03
+
+_PLUS = [
+    "gold_diff", "gold_diff_ratio", "unspent_gold_diff", "xp_diff", "level_diff",
+    "max_level_diff", "kills_diff", "towers_diff", "plates_diff", "inhibitors_diff",
+    "total_inhibitors_diff", "dragons_diff", "ocean_drake_diff", "infernal_drake_diff",
+    "mountain_drake_diff", "cloud_drake_diff", "hextech_drake_diff", "chemtech_drake_diff",
+    "grubs_diff", "heralds_diff", "atakhan_diff", "soul_diff", "baron_active_diff",
+    "baron_buff_remaining_diff", "elder_active_diff", "elder_buff_remaining_diff",
+    "alive_diff", "hp_pct_sum_diff", "respawn_timer_diff", "ults_ready_diff",
+]
+_CONTEXT = ["game_time", "next_dragon_timer", "next_baron_timer", "patch_num", "blue_side"]
+WP_FEATURE_COLS: list[str] = _PLUS + _CONTEXT
+MONOTONE_CONSTRAINTS: dict[str, int] = {**{c: 1 for c in _PLUS}, **{c: 0 for c in _CONTEXT}}
+
+LGB_PARAMS = dict(
+    n_estimators=500, learning_rate=0.03, num_leaves=31, min_child_samples=500,
+    subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_alpha=1.0, reg_lambda=5.0,
+    random_state=SEED, n_jobs=-1, verbose=-1,
+)
+
+
+def load_features(path: Path = FEATURES_PATH) -> pd.DataFrame:
+    return pd.read_parquet(path)
+
+
+def select_games(df: pd.DataFrame, series_ids: list[str]) -> pd.DataFrame:
+    return df[df["series_id"].isin(series_ids)].reset_index(drop=True)
+
+
+def metrics(y: np.ndarray, p: np.ndarray) -> dict[str, float]:
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return {
+        "log_loss": float(log_loss(y, p)),
+        "brier": float(brier_score_loss(y, p)),
+        "roc_auc": float(roc_auc_score(y, p)),
+        "accuracy": float(accuracy_score(y, p >= 0.5)),
+    }
+
+
+def calibration_table(y: np.ndarray, p: np.ndarray) -> pd.DataFrame:
+    """10 uniform-probability deciles and 10 equal-count quantile deciles."""
+    frames = []
+    bins = {
+        "uniform": np.minimum((p * 10).astype(int), 9),
+        "quantile": pd.qcut(pd.Series(p).rank(method="first"), 10, labels=False).to_numpy(),
+    }
+    for kind, b in bins.items():
+        for d in range(10):
+            m = b == d
+            n = int(m.sum())
+            if n == 0:
+                continue
+            mp, wr = float(p[m].mean()), float(y[m].mean())
+            frames.append(dict(kind=kind, decile=d, count=n, mean_pred=mp,
+                               empirical_win_rate=wr, abs_error=abs(mp - wr)))
+    return pd.DataFrame(frames)
+
+
+def _fit_fold(train: pd.DataFrame, features: list[str], params: dict, rng: np.random.RandomState):
+    """Inner 3-fold GroupKFold OOF on train games -> isotonic fitted on out-of-sample raw preds.
+
+    Early stopping uses the inner validation fold; the final model is refit on all train
+    games with the mean best iteration. Nothing from the outer test games is used.
+    """
+    mono = [MONOTONE_CONSTRAINTS[c] for c in features]
+    train = train.reset_index(drop=True)
+    oof_raw = np.full(len(train), np.nan)
+    best_iters = []
+    inner = StratifiedGroupKFold(n_splits=3, shuffle=True, random_state=int(rng.randint(1 << 30)))
+    for fit_idx, val_idx in inner.split(train, train["blue_won"], groups=train["game_id"]):
+        fit, val = train.iloc[fit_idx], train.iloc[val_idx]
+        m = lgb.LGBMClassifier(monotone_constraints=mono, **params)
+        m.fit(fit[features], fit["blue_won"], eval_set=[(val[features], val["blue_won"])],
+              callbacks=[lgb.early_stopping(50, verbose=False)])
+        oof_raw[val_idx] = m.predict_proba(val[features])[:, 1]
+        best_iters.append(m.best_iteration_ or params["n_estimators"])
+    iso = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
+    iso.fit(oof_raw, train["blue_won"])
+    final_params = {**params, "n_estimators": max(50, int(np.mean(best_iters) * 1.1))}
+    model = lgb.LGBMClassifier(monotone_constraints=mono, **final_params)
+    model.fit(train[features], train["blue_won"])
+    return model, iso
+
+
+def _baseline(train, test, cols):
+    clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, random_state=SEED))
+    clf.fit(train[cols], train["blue_won"])
+    return clf.predict_proba(test[cols])[:, 1]
+
+
+def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = None):
+    params = {**LGB_PARAMS, **(params or {})}
+    features = WP_FEATURE_COLS
+    df = df.reset_index(drop=True)
+    oof = pd.DataFrame({
+        "game_id": df["game_id"], "series_id": df["series_id"],
+        "t_seconds": df["t_seconds"], "blue_won": df["blue_won"],
+        "wp_raw": np.nan, "wp_pred": np.nan,
+        "wp_logistic_gold": np.nan, "wp_logistic_gold_time": np.nan, "fold": -1,
+    })
+    rng = np.random.RandomState(SEED)
+    bundle = {"models": [], "calibrators": [], "features": features,
+              "monotone_constraints": MONOTONE_CONSTRAINTS, "seed": SEED, "folds": []}
+    gkf = GroupKFold(n_splits=n_splits)
+    for k, (tr, te) in enumerate(gkf.split(df, df["blue_won"], groups=df["game_id"])):
+        train, test = df.iloc[tr], df.iloc[te]
+        assert not set(train["game_id"]) & set(test["game_id"])
+        model, iso = _fit_fold(train, features, params, rng)
+        raw = model.predict_proba(test[features])[:, 1]
+        oof.loc[te, "wp_raw"] = raw
+        oof.loc[te, "wp_pred"] = iso.predict(raw)
+        oof.loc[te, "wp_logistic_gold"] = _baseline(train, test, ["gold_diff"])
+        oof.loc[te, "wp_logistic_gold_time"] = _baseline(train, test, ["gold_diff", "game_time"])
+        oof.loc[te, "fold"] = k
+        bundle["models"].append(model)
+        bundle["calibrators"].append(iso)
+        bundle["folds"].append({"fold": k, "n_trees": int(model.n_estimators),
+                                "test_games": sorted(test["game_id"].unique().tolist())})
+    return oof, bundle
+
+
+def predict_wp(bundle: dict, X: pd.DataFrame) -> np.ndarray:
+    """Average calibrated WP across fold models."""
+    ps = [iso.predict(m.predict_proba(X[bundle["features"]])[:, 1])
+          for m, iso in zip(bundle["models"], bundle["calibrators"])]
+    return np.mean(ps, axis=0)
+
+
+def summarize(oof: pd.DataFrame, bundle: dict) -> dict:
+    y = oof["blue_won"].to_numpy()
+    out: dict = {"n_rows": int(len(oof)), "n_games": int(oof["game_id"].nunique()), "models": {}}
+    cals = {}
+    for name, col in [("lightgbm_calibrated", "wp_pred"), ("lightgbm_uncalibrated", "wp_raw"),
+                      ("logistic_gold_diff", "wp_logistic_gold"),
+                      ("logistic_gold_diff_game_time", "wp_logistic_gold_time")]:
+        p = oof[col].to_numpy()
+        m = metrics(y, p)
+        cal = calibration_table(y, p)
+        m["max_decile_abs_error"] = float(cal["abs_error"].max())
+        m["max_quantile_decile_abs_error"] = float(cal[cal.kind == "quantile"]["abs_error"].max())
+        m["max_uniform_decile_abs_error"] = float(cal[cal.kind == "uniform"]["abs_error"].max())
+        out["models"][name] = m
+        cals[name] = cal
+    out["lightgbm_beats_gold_baseline_logloss"] = bool(
+        out["models"]["lightgbm_calibrated"]["log_loss"]
+        < out["models"]["logistic_gold_diff"]["log_loss"])
+    out["calibration_within_3pts"] = bool(
+        out["models"]["lightgbm_calibrated"]["max_decile_abs_error"] <= TOLERANCE)
+    imp = np.mean([m.booster_.feature_importance("gain") for m in bundle["models"]], axis=0)
+    imp = imp / imp.sum()
+    out["feature_importance_gain"] = dict(sorted(zip(bundle["features"], map(float, imp)),
+                                                 key=lambda kv: -kv[1]))
+    per_fold = []
+    for k, g in oof.groupby("fold"):
+        per_fold.append({"fold": int(k), **metrics(g["blue_won"].to_numpy(), g["wp_pred"].to_numpy())})
+    out["per_fold_lightgbm_calibrated"] = per_fold
+    return out, cals
+
+
+def plot_calibration(oof: pd.DataFrame, path: Path) -> None:
+    y = oof["blue_won"].to_numpy()
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.5))
+    for ax, kind in zip(axes, ["quantile", "uniform"]):
+        x = np.linspace(0, 1, 100)
+        ax.fill_between(x, np.clip(x - TOLERANCE, 0, 1), np.clip(x + TOLERANCE, 0, 1),
+                        color="grey", alpha=0.2, label="±3 pt band")
+        ax.plot([0, 1], [0, 1], "k--", lw=1, label="perfect")
+        for col, label in [("wp_pred", "LightGBM (calibrated)"),
+                           ("wp_raw", "LightGBM (uncalibrated)"),
+                           ("wp_logistic_gold", "Gold-diff logistic")]:
+            t = calibration_table(y, oof[col].to_numpy())
+            t = t[t.kind == kind]
+            ax.plot(t["mean_pred"], t["empirical_win_rate"], "o-", label=label)
+        ax.set_xlabel("mean predicted Blue WP")
+        ax.set_ylabel("empirical Blue win rate")
+        ax.set_title(f"Reliability ({kind} deciles, held-out games)")
+        ax.legend(loc="upper left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+def write_report(summary: dict, cals: dict, path: Path) -> None:
+    L = ["# WP model report (held-out out-of-fold, GroupKFold by game_id)", "",
+         f"Games: {summary['n_games']}, rows: {summary['n_rows']}", "",
+         "## Metrics", "",
+         "| model | log loss | Brier | ROC AUC | accuracy | max decile abs err (all) | quantile | uniform |",
+         "|---|---|---|---|---|---|---|---|"]
+    for n, m in summary["models"].items():
+        L.append(f"| {n} | {m['log_loss']:.4f} | {m['brier']:.4f} | {m['roc_auc']:.4f} | "
+                 f"{m['accuracy']:.4f} | {m['max_decile_abs_error']:.4f} | "
+                 f"{m['max_quantile_decile_abs_error']:.4f} | {m['max_uniform_decile_abs_error']:.4f} |")
+    L += ["", f"LightGBM beats gold-diff logistic on log loss: **{summary['lightgbm_beats_gold_baseline_logloss']}**",
+          f"Calibrated LightGBM within ±3 pts in every decile: **{summary['calibration_within_3pts']}**", ""]
+    for n in ["lightgbm_calibrated", "logistic_gold_diff"]:
+        L += [f"## Calibration per decile: {n}", "",
+              "| kind | decile | count | mean_pred | win_rate | abs_error |", "|---|---|---|---|---|---|"]
+        for r in cals[n].itertuples():
+            L.append(f"| {r.kind} | {r.decile} | {r.count} | {r.mean_pred:.4f} | "
+                     f"{r.empirical_win_rate:.4f} | {r.abs_error:.4f} |")
+        L.append("")
+    L += ["## Per-fold (LightGBM calibrated)", "", "| fold | log loss | Brier | AUC | acc |", "|---|---|---|---|---|"]
+    for f in summary["per_fold_lightgbm_calibrated"]:
+        L.append(f"| {f['fold']} | {f['log_loss']:.4f} | {f['brier']:.4f} | {f['roc_auc']:.4f} | {f['accuracy']:.4f} |")
+    L += ["", "## Feature importance (mean normalised gain)", "", "| feature | gain share |", "|---|---|"]
+    for k, v in summary["feature_importance_gain"].items():
+        L.append(f"| {k} | {v:.4f} |")
+    L += ["", "Results are associations on held-out games, not causal claims."]
+    path.write_text("\n".join(L), encoding="utf-8")
+
+
+def run(df: pd.DataFrame, out_dir: Path = OUT_DIR, n_splits: int = 5,
+        params: dict | None = None) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    oof, bundle = cross_validate(df, n_splits=n_splits, params=params)
+    summary, cals = summarize(oof, bundle)
+    oof.drop(columns=["fold"]).assign(fold=oof["fold"]).to_parquet(out_dir / "oof_predictions.parquet")
+    pd.concat([c.assign(model=n) for n, c in cals.items()]).to_csv(
+        out_dir / "calibration_table_all_models.csv", index=False)
+    cals["lightgbm_calibrated"].to_csv(out_dir / "calibration_table.csv", index=False)
+    with open(out_dir / "model.pkl", "wb") as f:
+        pickle.dump(bundle, f)
+    (out_dir / "metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    plot_calibration(oof, out_dir / "calibration_curve.png")
+    write_report(summary, cals, out_dir / "wp_model_report.md")
+    return summary
+
+
+DEFAULT_PLOT_GAMES: list[str] = [
+    "a314f0ab-93ec-4567-9eaf-db1fca0067f3", "56103869-abdd-43b0-828d-6cbb31f1e86e",
+    "ab7eabbf-18e8-464e-bb5d-00048004aee1",  # series 2754338: OKSavingsBank BRION vs DRX
+    "38599476-fbe1-4847-8ca6-c46c8051eef0", "56ae95c7-bc80-4848-82c5-42f3b1039155",
+]  # series 2754505: Cloud9 Kia vs LYON
+MAJOR_OBJECTIVES = ["baron", "elder_dragon", "atakhan", "dragon", "inhibitor"]
+ANNOTATED_OBJECTIVES = ["baron", "elder_dragon", "atakhan", "inhibitor"]
+OBJ_COLORS = {"baron": "purple", "elder_dragon": "darkorange", "atakhan": "firebrick",
+              "inhibitor": "teal", "dragon": "grey"}
+SWING_WINDOW_S = 30
+
+
+def _mmss(t: float) -> str:
+    t = int(round(t))
+    return f"{t // 60:02d}:{t % 60:02d}"
+
+
+def top_wp_swings(g: pd.DataFrame, k: int = 3, window: int = SWING_WINDOW_S) -> pd.DataFrame:
+    """Top-k non-overlapping |WP(t+window) - WP(t)| swings for one game (needs exact t+window row)."""
+    s = g.drop_duplicates("t_seconds").set_index("t_seconds")["wp_pred"].sort_index()
+    end = s.reindex(s.index + window)
+    d = pd.DataFrame({"t_start": s.index, "wp_start": s.to_numpy(), "wp_end": end.to_numpy()}).dropna()
+    d["delta"] = d["wp_end"] - d["wp_start"]
+    d = d.reindex(d["delta"].abs().sort_values(ascending=False).index)
+    picked: list[int] = []
+    for r in d.itertuples():
+        if all(abs(r.t_start - p) >= window for p in picked):
+            picked.append(r.t_start)
+        if len(picked) == k:
+            break
+    return d[d["t_start"].isin(picked)].reset_index(drop=True)
+
+
+def _objective_events(objs: pd.DataFrame) -> pd.DataFrame:
+    o = objs[objs["objective_family"].isin(MAJOR_OBJECTIVES)
+             & objs["action"].isin(["kill", "destroy"])]
+    o = o.drop_duplicates(["objective_family", "objective_id", "t_seconds"])
+    return o.sort_values("t_seconds").reset_index(drop=True)
+
+
+def plot_wp_curves_for_games(game_ids: list[str] | None = None,
+                             out_dir: Path | None = None) -> list[Path]:
+    """Plot held-out WP curves per game + write wp_curves_summary.md. Returns the PNG paths."""
+    from src.config import DATA_DIR  # local: only needed here
+
+    game_ids = list(game_ids or DEFAULT_PLOT_GAMES)
+    out_dir = Path(out_dir) if out_dir else OUT_DIR
+    plots = out_dir / "plots"
+    plots.mkdir(parents=True, exist_ok=True)
+    oof = pd.read_parquet(out_dir / "oof_predictions.parquet")
+    games = pd.read_csv(Path(DATA_DIR) / "meta" / "games.csv", dtype=str)
+    games = games[games["title"] == "lol"].set_index("game_id")
+    paths: list[Path] = []
+    md = ["# WP curve sanity check (held-out out-of-fold predictions)", "",
+          "Blue-team win probability from the calibrated LightGBM model; swings are "
+          f"|WP(t+{SWING_WINDOW_S}s) - WP(t)|. Associations, not causal claims.", ""]
+    for gid in game_ids:
+        meta = games.loc[gid]
+        sid, gnum = meta["series_id"], meta["game_number"]
+        g = oof[oof["game_id"] == gid].sort_values("t_seconds")
+        if g.empty:
+            raise ValueError(f"no OOF predictions for game {gid}")
+        objs = pd.read_parquet(ARTIFACTS_DIR / "objectives" / f"{sid}.parquet")
+        ev = _objective_events(objs[objs["game_id"] == gid])
+        sw = top_wp_swings(g)
+        names = {meta["team1_id"]: meta["team1_name"], meta["team2_id"]: meta["team2_name"]}
+        sides = {meta["team1_side"]: meta["team1_name"], meta["team2_side"]: meta["team2_name"]}
+        winner = names.get(str(meta["winner_team_id"]).split(".")[0], "unknown")
+        blue, red = sides.get("blue", "?"), sides.get("red", "?")
+
+        fig, ax = plt.subplots(figsize=(13, 5.5))
+        tm = g["t_seconds"] / 60.0
+        ax.plot(tm, g["wp_pred"], color="tab:blue", lw=2, label="LightGBM WP (Blue)")
+        ax.plot(tm, g["wp_logistic_gold"], color="tab:orange", lw=1.2, alpha=0.8,
+                label="Gold-diff baseline")
+        ax.axhline(0.5, color="k", ls="--", lw=1)
+        for r in ev[ev["objective_family"].isin(ANNOTATED_OBJECTIVES)].itertuples():
+            x = r.t_seconds / 60.0
+            ax.axvline(x, color=OBJ_COLORS[r.objective_family], ls=":", lw=1.2, alpha=0.8)
+            ax.text(x, 1.01, r.objective_family.replace("_dragon", "")[:4].title(),
+                    rotation=90, fontsize=7, va="bottom", ha="center",
+                    color=OBJ_COLORS[r.objective_family])
+        for i, r in enumerate(sw.itertuples(), 1):
+            ax.axvspan(r.t_start / 60.0, (r.t_start + SWING_WINDOW_S) / 60.0,
+                       color="gold", alpha=0.35)
+            ax.annotate(f"#{i} {r.delta:+.0%}", ((r.t_start + 15) / 60.0, 0.03 + 0.06 * (i % 2)),
+                        fontsize=8, ha="center")
+        ax.set_ylim(0, 1.12)
+        ax.set_xlabel("game time (min)")
+        ax.set_ylabel("Blue win probability")
+        ax.set_title(f"{sid} game {gnum}: Blue={blue} vs Red={red}; winner={winner}")
+        ax.legend(loc="lower left", fontsize=8)
+        fig.tight_layout()
+        path = plots / f"wp_curve_{sid}_g{gnum}_{gid[:8]}.png"
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        paths.append(path)
+
+        md += [f"## {sid} game {gnum} ({gid[:8]})", "",
+               f"- Teams: Blue **{blue}** vs Red **{red}**", f"- Winner: **{winner}**",
+               f"- Final duration (last WP row): {_mmss(g['t_seconds'].max())}",
+               f"- Plot: `{path.name}`", "",
+               "| # | time | ΔWP (Blue) | nearby kills/objectives (±45s) | replay link |",
+               "|---|---|---|---|---|"]
+        for i, r in enumerate(sw.itertuples(), 1):
+            near = ev[(ev["t_seconds"] >= r.t_start - 45) & (ev["t_seconds"] <= r.t_start + SWING_WINDOW_S + 45)]
+            near_s = "; ".join(f"{_mmss(x.t_seconds)} {x.objective_family} {x.objective_id}"
+                               for x in near.itertuples()) or "none recorded"
+            link = f"?game_id={gid}&t={int(r.t_start)}&series_id={sid}"
+            md.append(f"| {i} | {_mmss(r.t_start)}-{_mmss(r.t_start + SWING_WINDOW_S)} | "
+                      f"{r.delta:+.1%} ({r.wp_start:.0%}→{r.wp_end:.0%}) | {near_s} | `{link}` |")
+        md.append("")
+    md.append("Note: only baron, elder dragon, atakhan, dragon and inhibitor objectives are "
+              "listed; player kills are not in the objectives table.")
+    (out_dir / "wp_curves_summary.md").write_text("\n".join(md), encoding="utf-8")
+    return paths
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--series", nargs="*", help="restrict to these series ids (small test)")
+    ap.add_argument("--out", type=Path, default=OUT_DIR)
+    ap.add_argument("--splits", type=int, default=5)
+    a = ap.parse_args()
+    df = load_features()
+    if a.series:
+        df = select_games(df, a.series)
+    s = run(df, a.out, a.splits)
+    print(json.dumps({k: s[k] for k in ["n_rows", "n_games", "models",
+                                        "lightgbm_beats_gold_baseline_logloss",
+                                        "calibration_within_3pts"]}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,242 @@
+# Progress Log
+
+Running log of tasks from `docs/PLAN.md` in execution order.
+
+---
+
+## Phase 0 — Setup
+
+### Task 0.1 — Project skeleton and `pyproject.toml`
+- **Status:** pass
+- **Files changed:** `pyproject.toml`, `src/__init__.py`, `tests/__init__.py`, `artifacts/` (created directory)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pip install -e .` → exit code 0 (`Successfully installed hackathon-c9-0.1.0` + dependencies in Python 3.13.18 `.venv`).
+  - Command: `.\.venv\Scripts\python.exe -m pytest`
+    ```
+    ============================= test session starts =============================
+    platform win32 -- Python 3.13.18, pytest-9.2.0, pluggy-1.7.0
+    rootdir: C:\Users\user\Documents\Code\hackathon_c9
+    configfile: pyproject.toml
+    testpaths: tests
+    plugins: anyio-4.16.0
+    collected 0 items
+
+    ============================ no tests ran in 0.02s ============================
+    ```
+- **Unverified / notes:** Python 3.13.18 virtual environment (`.venv`) used so prebuilt Windows wheels install cleanly for all allowed packages (`zstandard`, `lightgbm`, `xgboost`, `pymc`, `hdbscan`, `shap`, `streamlit`, etc.).
+
+### Task 0.2 — `.gitignore` rules for data and derived artifacts
+- **Status:** pass
+- **Files changed:** `.gitignore`
+- **Acceptance check & output:**
+  - Verified `artifacts/`, `*.parquet`, `*.duckdb`, `*.sqlite`, `data/`, `stl-hackathon-2026-grid-starter/`, `*.zst`, `*.jsonl` are in `.gitignore`.
+  - Command: `git ls-files` filtered by `\.(zst|jsonl|parquet|sqlite|duckdb)$|stl-hackathon-2026-grid-starter` → `Matches count: 0` (prints nothing).
+- **Unverified / notes:** None.
+
+### Task 0.3 — `src/config.py` (`DATA_DIR` from `STL_DATA_DIR`)
+- **Status:** pass
+- **Files changed:** `src/config.py`, `tests/test_config.py`
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -c "import src.config; print(src.config.DATA_DIR)"` → `data\stl-hackathon-2026-grid-starter`
+  - Command: `.\.venv\Scripts\python.exe -m pytest` → `2 passed in 0.02s`
+- **Unverified / notes:** None.
+
+### Task 0.4 — `docs/workflow-log.md`
+- **Status:** pass
+- **Files changed:** `docs/workflow-log.md`
+- **Acceptance check & output:**
+  - Verified `docs/workflow-log.md` exists and contains structured entries (`Date`, `Task`, `Tool`, `Model`, `Result`) for every task executed.
+- **Unverified / notes:** None.
+
+---
+
+## Phase 1 — Parser
+
+### Task 1.1 — `src/io.py` (streaming `.zst` envelopes, `!` reversals, rolled-back games)
+- **Status:** pass
+- **Files changed:** `src/io.py`, `tests/test_io.py`
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `11 passed in 2.21s` (`test_config.py` + `test_io.py`).
+  - Series `2754338` verification:
+    - Envelopes: `2,413` (matches direct count `2,413`).
+    - Raw events (`apply_reversals=False`): `2,700` across `62` event types (matches direct count `2,700`; top types: `player-purchased-item` = 777, `player-completed-increaseLevel` = 424, `player-used-ability` = 373, `player-lost-item` = 278, `player-killed-player` = 77, `player-!purchased-item` = 19).
+    - Reversals applied (`apply_reversals=True`): `2,662` events remain (`2,700 - 19 reversals - 19 undone purchases`), `player-purchased-item` = 758, `player-!purchased-item` = 0.
+    - Synthetic rollback test verified `series-!started-game` drops all events for rolled-back `game_id`.
+- **Unverified / notes:** Series `2754338` has no `series-!started-game` rollback in the real file; rollback logic verified via unit test on synthetic envelopes and `valid_game_ids` filtering from `meta/games.csv`.
+
+### Task 1.2 — `src/parse.py` (`states` table)
+- **Status:** pass
+- **Files changed:** `src/parse.py`, `tests/test_parse.py`, `artifacts/states/2754338.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q -s tests/test_parse.py` → `23 passed in 10.02s` (`63 passed` across full suite).
+  - Series `2754338` (3 games, `16,420` rows total in `artifacts/states/2754338.parquet`):
+    - Game 1 (`a314f0ab-93ec-4567-9eaf-db1fca0067f3`): `5,770` rows, `10` players, `t_seconds` range `1..1740`, median position gap = `2.0 s` for all 10 players.
+    - Game 2 (`56103869-abdd-43b0-828d-6cbb31f1e86e`): `4,420` rows, `10` players, `t_seconds` range `1..1652`, median position gap = `2.0 s` for all 10 players.
+    - Game 3 (`ab7eabbf-18e8-464e-bb5d-00048004aee1`): `6,230` rows, `10` players, `t_seconds` range `1..2477`, median position gap = `2.0 s` for all 10 players.
+    - Raw positions stored without clamping + `out_of_bounds` boolean column (`not (300 <= x <= 16000 and 200 <= y <= 16000)`):
+      - Share out of bounds: `37 / 16,420` rows (`0.2253%` in `states`; `12 / 14,880` known-position rows = `0.0806%` in `states_3s`).
+      - Location of out-of-bounds rows: 100% (`37/37`, `sides={'blue': 37}`) are in the Blue-side fountain/spawn platform (`x in [130.0, 362.0]`, `y in [135.0, 675.0]`, just below `map.bounds.min = (300.0, 200.0)`). Overall `x` range `[130.0, 14589.0]`, `y` range `[135.0, 14673.0]`.
+    - Zero duplicate `(game_id, t_seconds, player_id)` keys; zero NaNs in `hp`, `max_hp`, `armor`, `gold`, `level`.
+- **Unverified / notes:** Tested on series `2754338` (3 games); full 1,739-game run is Task 1.7.
+
+### Task 1.3 — `src/parse.py` (`events` table)
+- **Status:** pass
+- **Files changed:** `src/parse.py`, `tests/test_parse.py`, `artifacts/events/2754338.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `19 passed in 4.50s`
+  - Series `2754338` (`2,640` rows across 3 games in `artifacts/events/2754338.parquet`):
+    - Kills per team (`player-killed-player` grouped by `(game_id, actor_team_id)`) match `meta/games.csv` final box scores 100%:
+      - Game 1: `18` vs `2` (box score `18` vs `2`)
+      - Game 2: `5` vs `13` (box score `5` vs `13`)
+      - Game 3: `17` vs `22` (box score `17` vs `22`)
+    - Item events (`1,103` rows): `0` missing `item_name` (`100%` resolved, including `197` `"Control Ward"` `player-lost-item` events).
+    - Player in-game events (`t >= 1`, `2,215` rows): `0` missing `x, y`, all inside `map.bounds`.
+- **Unverified / notes:** Tested on series `2754338` (3 games); full 1,739-game run is Task 1.7.
+
+### Task 1.4 — `src/parse.py` (`objectives` table)
+- **Status:** pass
+- **Files changed:** `src/parse.py`, `tests/test_parse.py`, `artifacts/objectives/2754338.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `22 passed in 5.86s`
+  - Series `2754338` (`151` rows across 3 games in `artifacts/objectives/2754338.parquet`; breakdown: `grub=36, tower=33, dragon=26, plate=19, baron=10, inhibitor=10, herald=6, atakhan=6, nexus=3, elder_dragon=2`):
+    - Verified 56 count assertions comparing parsed `objectives` against each game's final `seriesState` snapshot (`team.objectives` completionCount and `game.structures` destroyed state): 100% match across all 3 games and both teams for dragons by type, elder dragon, baron, herald, void grubs, Atakhan, towers, turret plates, inhibitors (destroys minus respawns), and nexus.
+- **Unverified / notes:** Tested on series `2754338` (3 games); full 1,739-game run is Task 1.7.
+
+### Task 1.5 — Role assignment (`top`/`jg`/`mid`/`bot`/`sup`)
+- **Status:** pass
+- **Files changed:** `src/parse.py`, `tests/test_parse.py`, `artifacts/states/2754338.parquet`, `artifacts/states/2754505.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `24 passed in 4.88s`
+  - Verified on 5 games across series `2754338` (LCK: BRION vs DRX) and `2754505` (LTA North: Cloud9 Kia vs LYON), including pro lane-swap games:
+    - `100%` of teams (`10/10` team-games, ≥ 98% required) assign a strict bijection of `{"top", "jg", "mid", "bot", "sup"}` across their 5 active players.
+    - Verified exact player roles: Cloud9 Kia (`Thanatos=top, Blaber=jg, Loki=mid, Zven=bot, Vulcan=sup`), LYON (`Licorice=top, Oddielan=jg, Saint=mid, Hena=bot, Lyonz=sup`), BRION (`Morgan=top, HamBak=jg, Clozer=mid, Hype=bot, Pollu=sup`), DRX (`Rich=top, Sponge=jg, Ucal=mid, LazyFeel=bot, Andil=sup`).
+- **Unverified / notes:** Full 1,739-game role bijection rate will be reported in Task 1.7.
+
+### Task 1.6 — Resample `states` to regular 3 s grid (`states_3s`)
+- **Status:** pass
+- **Files changed:** `src/parse.py`, `tests/test_parse.py`, `artifacts/states_3s/2754338.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `28 passed in 5.48s`
+  - Series `2754338` (`19,550` rows across 3 games in `artifacts/states_3s/2754338.parquet`; `580`, `550`, and `825` 3-second ticks per player for games 1, 2, 3):
+    - `np.diff(t_seconds) == 3` everywhere for all 10 players in each game.
+    - `0` NaN positions (`x, y`) where `gap_s <= 10.0` (`14,880` rows with `gap_s <= 10.0`).
+    - All `4,670` rows with `gap_s > 10.0` have `position_unknown == True` and `x, y` set to `NaN` (`x_interp, y_interp` retained for reference).
+    - Non-position state columns forward-filled strictly from `t_prev <= t` (verified zero future leakage).
+- **Unverified / notes:** Full 1,739-game run is Task 1.7.
+
+### Task 1.7 — Full parser run on all 1,739 games
+- **Status:** pass
+- **Files changed:** `src/parse.py`, `tests/test_parse.py`, `artifacts/parse_report.md`, `artifacts/{states,states_3s,events,objectives}/*.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m src.parse` (completed in `108 s` across 12 workers)
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `32 passed in 11.90s`
+  - Key metrics from `artifacts/parse_report.md`:
+    - Series parsed: `744 / 745` (`99.87%`)
+    - Games parsed: `1,737 / 1,739` (`99.88%`, exceeds `≥ 99%` target)
+    - Teams with strict 5-role bijection `{"top", "jg", "mid", "bot", "sup"}`: `3,472 / 3,474` (`99.94%`, exceeds `≥ 98%` target)
+    - Total rows generated:
+      - `states`: `10,544,650` rows
+      - `states_3s`: `11,457,750` rows
+      - `events`: `1,748,635` rows
+      - `objectives`: `100,199` rows
+    - Listed failures (`2` games, both unstarted in `meta/games.csv` with `started_at=""`, `finished=False`):
+      1. Series `2885343`, game `57d2436b-fd4a-46fd-8799-393d696c3cdf`
+      2. Series `2782419`, game `9a86d081-9cc7-425a-8c7e-19020907d6f5`
+- **Unverified / notes:** Caught and filtered single-snapshot clock spikes (`~7,150,000 s` uint32 underflow in 9 series such as `2901030`) using a clock sanity filter (`t <= 7200 s` and forward jump `<= 600 s`). One game (`3ac8f0c2-a0fc-4995-9ce1-8f4d31815c63`) had a 4v6 team-ID swap in `rosters.csv`.
+
+---
+
+## Phase 2 — Replay Viewer
+
+### Task 2.1 — Streamlit replay viewer (`app/replay.py`)
+- **Status:** blocked (code & automated tests pass; awaiting human domain-lead < 30 s kill-lookup check per instruction #3)
+- **Files changed:** `app/__init__.py`, `app/replay.py`, `app/assets/summoners_rift.png`, `tests/test_replay.py`
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `66 passed` (`14 passed` in `tests/test_replay.py`).
+  - Automated & browser checks verified:
+    - Game selector across all `1,737` parsed LoL games with team/series/game search and direct "Jump to kill / objective" selector.
+    - Loads raw ~2 s player positions from `artifacts/states/{series_id}.parquet` (`5,770` rows in game `a314f0ab-93ec-4567-9eaf-db1fca0067f3`), plus alive status, HP, and kill/objective events, and passes them once as JSON (`build_replay_payload`) to a 60 fps `requestAnimationFrame` HTML5 `<canvas>` component (`streamlit.components.v1.html`, `build_replay_component_html`) with zero Streamlit reruns during playback.
+    - Controls inside the HTML component: **Play / Pause** (`#play-pause-btn`), **Speed** buttons (`1x`, `2x`, `4x`, `8x`), step buttons (`-15s`, `-3s`, `+3s`, `+15s`), and a continuous **Scrubber** (`#time-scrubber`), plus the page note `"Movement between samples is interpolated."`.
+    - Client-side and Python (`interpolate_player_at`) linear interpolation between consecutive raw samples with explicit non-interpolation rules verified in both `pytest` and headless Microsoft Edge (`msedge.exe --headless=new`):
+      1. **Recall / teleport (`> 600 units/s`) snaps to base**: Verified on Miss Fortune (`player_id=28898`, `t=233 -> 240 s`, `(3798, 11884) -> (422, 599)`, `1,683 u/s`) and Jayce (`player_id=20786`, `t=311 -> 312 s`, `(14102, 4781) -> (14340, 14391)`, `9,613 u/s`) — holds lane position for `t < t1` (`mode="snap"`) and snaps directly to fountain at `t1`.
+      2. **Dead player does not glide and snaps to fountain on respawn**: Verified on Leona (`player_id=20733`, dead `t=400..411.8 s` at `(3659, 9692)` with `alive=False, mode="dead", hp_pct=0.0`, snapping to Red fountain `(14340, 14391)` on respawn at `t=412.0 s`).
+      3. **Gap `> 10 s` fades dot (`position_unknown=True`)**: Verified on Leona (`player_id=20733`, `19 s` gap `t=3 -> 22 s`, `mode="unknown"`, `position_unknown=True` at `t=12.0 s`).
+      4. **Smooth `8x` playback in browser**: Verified in headless Edge that clicking `8x` and `Play` advances `currentT` smoothly by `+8.0 s` (`232.0 s -> 240.0 s`) across `60` `requestAnimationFrame` ticks (`60 fps`) with `0` Streamlit reruns, while updating the in-component Objectives table (`7` rows), Dragon/Baron timers, and Players table (`10` rows) in place without fading or layout shifts.
+- **Unverified / notes:** Human acceptance check ("domain lead can find a given kill by timestamp in < 30 s") requires the domain lead to open `streamlit run app/replay.py`.
+
+### Task 2.2 — Deep links from URL query parameters
+- **Status:** pass
+- **Files changed:** `app/replay.py`, `tests/test_replay.py`
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_replay.py -q` → `14 passed in 1.94s`
+  - Headless Streamlit `AppTest.from_file("app/replay.py")` verified that opening with URL query parameters `?game_id=a314f0ab-93ec-4567-9eaf-db1fca0067f3&t=840` and `?game_id=a314f0ab-93ec-4567-9eaf-db1fca0067f3&t=841` opens that exact game paused at that exact second (`initial_t = 840` and `841`) with zero exceptions.
+- **Unverified / notes:** None.
+
+---
+
+## Phase 3 — Win Probability Model
+
+### Task 3.1 — Team-state features per 3 s (`wp_features`)
+- **Status:** pass
+- **Files changed:** `src/wp_features.py`, `tests/test_wp_features.py`, `artifacts/wp_features.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Small 3-game run on series `2754338` first: `8 passed` in `tests/test_wp_features.py`.
+  - Strict no-leakage check: truncated and randomized future events/states after `T = 450, 900, 1350 s` on real game `a314f0ab-93ec-4567-9eaf-db1fca0067f3`; `pd.testing.assert_frame_equal` confirmed 100% bit-for-bit equality for all rows `t_seconds <= T`.
+  - Full run across all `1,737` parsed games: wrote `artifacts/wp_features.parquet` (`1,145,775` rows, `1,737` games, `98` columns, `0` NaN cells, Blue win rate = `0.5285`).
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `52 passed in 15.25s`.
+- **Unverified / notes:** None.
+
+### Task 3.2 — LightGBM WP model with monotonic constraints + isotonic calibration (`GroupKFold` by `game_id`)
+- **Status:** pass
+- **Files changed:** `src/wp_model.py`, `tests/test_wp_model.py`, `artifacts/wp_model/{model.pkl,oof_predictions.parquet,calibration_table.csv,calibration_table_all_models.csv,calibration_curve.png,metrics.json,wp_model_report.md}` (git-ignored)
+- **Acceptance check & output:**
+  - Tested on 6-game small subset first (3 Blue wins, 3 Red wins across series `2754338`, `2754505`, `3011399`), verifying `GroupKFold` game isolation and monotonic constraints (`+gold_diff`, `+xp_diff`, `+towers_diff` never decrease WP).
+  - Full 5-fold `GroupKFold(n_splits=5)` by `game_id` across all `1,737` games (`1,145,775` rows) with inner 3-fold `StratifiedGroupKFold` OOF isotonic calibration:
+    - Held-out Log Loss: `0.5239`
+    - Held-out Brier Score: `0.1788`
+    - Held-out ROC AUC: `0.8034`
+    - Held-out Accuracy: `0.7124`
+    - Held-out Calibration Error across all 10 deciles: max absolute error = `0.0173` (`1.73 pts` on uniform deciles) and `0.0152` (`1.52 pts` on quantile deciles) — every decile is well within the required `±3.0 pts` (`<= 0.03`).
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `61 passed in 36.70s`.
+- **Unverified / notes:** Human review of calibration before Phase 4 is required per instruction #5.
+
+### Task 3.3 — Gold-diff-only logistic baseline comparison
+- **Status:** pass
+- **Files changed:** `src/wp_model.py`, `tests/test_wp_model.py`, `artifacts/wp_model/{metrics.json,wp_model_report.md}`
+- **Acceptance check & output:**
+  - Evaluated on the identical 5-fold `GroupKFold` game splits (`1,737` games, `1,145,775` rows):
+    - `logistic_gold_diff` (`["gold_diff"]`): Log Loss = `0.5558`, Brier = `0.1894`, ROC AUC = `0.7809`, Accuracy = `0.6968`, Max Decile Error = `0.0425` (`4.25 pts`).
+    - `logistic_gold_time` (`["gold_diff", "game_time"]`): Log Loss = `0.5556`, Brier = `0.1892`, ROC AUC = `0.7812`, Accuracy = `0.6976`, Max Decile Error = `0.0391` (`3.91 pts`).
+    - LightGBM (`0.5239`) beats the gold-diff logistic baseline (`0.5558`) by `-0.0319` log loss and `-0.0106` Brier score.
+- **Unverified / notes:** None.
+
+### Task 3.4 — Optional PyTorch set model over 10 players
+- **Status:** pass (skipped — optional task, and `torch` is outside the allowed package list in issue instructions)
+- **Files changed:** None
+- **Acceptance check & output:**
+  - Marked optional (`—`) in `docs/PLAN.md` and `AGENTS.md §7`; `torch` is not in the allowed package list (`pandas, polars, pyarrow, zstandard, lightgbm, xgboost, scikit-learn, shap, pymc, hdbscan, matplotlib, streamlit, pytest`).
+- **Unverified / notes:** None.
+
+### Task 3.5 — Plot WP curves for 5 known games; domain lead sanity-checks swings
+- **Status:** blocked (plots & swing summary generated and tested; awaiting human domain-lead sanity-check per instruction #3 and Phase 3 calibration review per instruction #5)
+- **Files changed:** `src/wp_model.py`, `tests/test_wp_model.py`, `artifacts/wp_model/plots/*.png` (5 PNGs, git-ignored), `artifacts/wp_model/wp_curves_summary.md` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `63 passed in 36.8s`
+  - Generated 5 annotated WP curve plots in `artifacts/wp_model/plots/` and `artifacts/wp_model/wp_curves_summary.md` with top-3 non-overlapping 30 s WP swings (`|WP(t+30) - WP(t)|`), objective markers (Baron, Elder, Atakhan, Dragon, Inhibitor), and replay viewer deep links (`?game_id=...&t=...&series_id=...`) for:
+    1. Series `2754338` Game 1 (`a314f0ab-93ec-4567-9eaf-db1fca0067f3`, OKSavingsBank BRION vs DRX)
+    2. Series `2754338` Game 2 (`56103869-abdd-43b0-828d-6cbb31f1e86e`, OKSavingsBank BRION vs DRX)
+    3. Series `2754338` Game 3 (`ab7eabbf-18e8-464e-bb5d-00048004aee1`, DRX vs OKSavingsBank BRION)
+    4. Series `2754505` Game 1 (`38599476-fbe1-4847-8ca6-c46c8051eef0`, LYON vs Cloud9 Kia)
+    5. Series `2754505` Game 2 (`56ae95c7-bc80-4848-82c5-42f3b1039155`, LYON vs Cloud9 Kia)
+- **Unverified / notes:** Human sanity-check of the 5 WP curve plots and calibration review required before starting Phase 4.
+
+---
+
+## Step A — Checkpoint Commit
+- **Status:** pass
+- **Files changed:** `pyproject.toml`, `.gitignore`, `.aiignore`, `src/`, `tests/`, `app/`, `docs/`
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_replay.py -q` → `14 passed in 2.00s` (verified `app/replay.py` works cleanly including headless `AppTest`).
+  - Command: `(git 'ls-files') -match '\.(zst|jsonl|parquet|sqlite|duckdb)$|stl-hackathon-2026-grid-starter'` → printed nothing (`0` matches).
+  - Committed staged files with message `"Phases 0-3 work, replay layout fixes, plan updates"`.
+- **Unverified / notes:** None.

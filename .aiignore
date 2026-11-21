@@ -1,0 +1,9 @@
+# Keep AI agents from indexing or reading bulk data (saves credits; data is licensed)
+data/
+artifacts/
+*.zst
+*.jsonl
+*.parquet
+*.duckdb
+*.sqlite
+.idea/
