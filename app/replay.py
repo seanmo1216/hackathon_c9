@@ -715,6 +715,38 @@ def load_game_wp_timeline(game_id: str, artifacts_dir: Path | None = None) -> li
     return list(_load_oof_wp_by_game(str(oof_path.resolve())).get(str(game_id), []))
 
 
+@functools.lru_cache(maxsize=4)
+def _load_pattern_annotations_by_game(pw_path_str: str) -> dict[str, list[list[Any]]]:
+    p = Path(pw_path_str)
+    if not p.exists():
+        return {}
+    cols = ["game_id", "t_start", "t_end", "pattern_id", "player_id", "value_60s"]
+    df = pd.read_parquet(p, columns=cols)
+    df = df.sort_values(["game_id", "t_start", "pattern_id", "player_id"], kind="stable")
+    out: dict[str, list[list[Any]]] = {}
+    for gid, grp in df.groupby("game_id", sort=False):
+        rows: list[list[Any]] = []
+        for r in grp.itertuples(index=False):
+            rows.append([
+                int(r.t_start),
+                int(r.t_end),
+                str(r.pattern_id),
+                str(r.player_id),
+                round(float(r.value_60s), 4),
+            ])
+        out[str(gid)] = rows
+    return out
+
+
+def load_game_pattern_annotations(game_id: str, artifacts_dir: Path | None = None) -> list[list[Any]]:
+    """Return `[[t_start, t_end, pattern_label, player_id, value_60s], ...]` from Step F discovery output."""
+    art = artifacts_dir or ARTIFACTS_DIR
+    pw_path = art / "discovery" / "pattern_windows.parquet"
+    if not pw_path.exists():
+        return []
+    return [list(x) for x in _load_pattern_annotations_by_game(str(pw_path.resolve())).get(str(game_id), [])]
+
+
 def build_replay_payload(
     raw_states: pd.DataFrame,
     events: pd.DataFrame,
@@ -747,7 +779,10 @@ def build_replay_payload(
         timelines_dict = {str(k): list(v) for k, v in timelines.items()}
         if "wp_blue" not in timelines_dict:
             timelines_dict["wp_blue"] = load_game_wp_timeline(game_id, artifacts_dir=artifacts_dir)
-    annotations_list: list[Any] = list(annotations) if annotations is not None else []
+    if annotations is None:
+        annotations_list: list[Any] = load_game_pattern_annotations(game_id, artifacts_dir=artifacts_dir)
+    else:
+        annotations_list = list(annotations)
     kill_log = build_kill_log(events, raw_states, game_id, series_id)
     kills_list: list[dict[str, Any]] = []
     for r in kill_log.itertuples(index=False):
@@ -954,6 +989,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
           <span id="wp-current-val" style="font-family:monospace;color:#6bb8ff;">--</span>
         </div>
         <canvas id="wp-timeline-canvas" width="540" height="86"></canvas>
+        <div id="wp-annotation-info" class="interp-note" style="margin-top:4px;"></div>
       </div>
     </div>
 
@@ -1019,8 +1055,11 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   wpCanvas.height = WP_H * dpr;
   wpCtx.scale(dpr, dpr);
   const wpCurrentVal = document.getElementById("wp-current-val");
+  const wpAnnotationInfo = document.getElementById("wp-annotation-info");
   const wpSeries = (DATA.timelines && Array.isArray(DATA.timelines.wp_blue)) ? DATA.timelines.wp_blue : [];
   const annotations = Array.isArray(DATA.annotations) ? DATA.annotations : [];
+  const playerById = {{}};
+  DATA.players.forEach(function(p) {{ playerById[String(p.player_id)] = p; }});
 
   const playBtn = document.getElementById("play-pause-btn");
   const scrubber = document.getElementById("time-scrubber");
@@ -1047,6 +1086,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     frameCount: 0,
     lastFramePlayers: [],
     currentWpBlue: null,
+    selectedAnnotation: null,
   }};
   window.__replayState = state;
   window.__replayData = DATA;
@@ -1131,16 +1171,53 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     wpCtx.fillText(fmtTime(DATA.max_t), padL + plotW, WP_H - 2);
     wpCtx.restore();
 
-    // Optional annotations: [t_start, t_end, label, player_id, value]
+    // Optional annotations: [t_start, t_end, label, player_id, value_60s]
+    let activeAnn = state.selectedAnnotation;
+    if (activeAnn && (t < Number(activeAnn[0]) - 0.5 || t > Number(activeAnn[1]) + 0.5)) {{
+      activeAnn = null;
+    }}
     for (let i = 0; i < annotations.length; i++) {{
       const a = annotations[i];
       if (!Array.isArray(a) || a.length < 2) continue;
-      const ax0 = tToX(Number(a[0]));
-      const ax1 = tToX(Number(a[1]));
+      const t0 = Number(a[0]);
+      const t1 = Number(a[1]);
+      const ax0 = tToX(t0);
+      const ax1 = tToX(t1);
+      const val60 = a.length >= 5 ? Number(a[4]) : 0.0;
+      const isCurrent = (t >= t0 && t <= t1);
+      if (isCurrent && (!activeAnn || val60 < Number(activeAnn[4] || 0))) {{
+        activeAnn = a;
+      }}
       wpCtx.save();
-      wpCtx.fillStyle = "rgba(210, 153, 34, 0.25)";
+      wpCtx.fillStyle = isCurrent ? "rgba(248, 81, 73, 0.24)" : "rgba(210, 153, 34, 0.12)";
       wpCtx.fillRect(Math.min(ax0, ax1), padT, Math.max(2, Math.abs(ax1 - ax0)), plotH);
+      // Small clickable mark at ax0 on top rail
+      const markY = padT + 4;
+      wpCtx.fillStyle = val60 < 0 ? "#f85149" : "#d29922";
+      wpCtx.strokeStyle = (activeAnn === a) ? "#ffffff" : "#0b131e";
+      wpCtx.lineWidth = (activeAnn === a) ? 1.5 : 0.8;
+      wpCtx.beginPath();
+      wpCtx.arc(ax0, markY, (activeAnn === a) ? 3.8 : 2.8, 0, Math.PI * 2);
+      wpCtx.fill();
+      wpCtx.stroke();
       wpCtx.restore();
+    }}
+    if (wpAnnotationInfo) {{
+      if (activeAnn) {{
+        const pInfo = playerById[String(activeAnn[3])];
+        const pLabel = pInfo ? (pInfo.player_name + " (" + pInfo.role.toUpperCase() + " " + pInfo.champion + ")") : ("player " + String(activeAnn[3]));
+        const vPts = (Number(activeAnn[4] || 0) * 100.0);
+        const vSign = vPts >= 0 ? "+" : "";
+        wpAnnotationInfo.textContent =
+          "Window [" + fmtTime(Number(activeAnn[0])) + "\u2013" + fmtTime(Number(activeAnn[1])) + "] " +
+          String(activeAnn[2]) + " \u2014 " + pLabel +
+          " | WP change in this window (60s): " + vSign + vPts.toFixed(1) + " WP pts (association, not cause)";
+      }} else if (annotations.length > 0) {{
+        wpAnnotationInfo.textContent =
+          "Pattern marks (" + annotations.length + "): click a mark on the WP timeline to jump to that moment (values show WP change in this window, not cause).";
+      }} else {{
+        wpAnnotationInfo.textContent = "";
+      }}
     }}
 
     // Blue WP curve
@@ -1616,11 +1693,46 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     renderFrame(true);
   }});
 
+  function selectAnnotationMark(a) {{
+    if (!a || !Array.isArray(a) || a.length < 2) return;
+    state.selectedAnnotation = a;
+    state.currentT = Math.max(DATA.min_t, Math.min(DATA.max_t, Number(a[0])));
+    renderFrame(true);
+  }}
+  window.__clickAnnotationMark = function(idx) {{
+    if (idx >= 0 && idx < annotations.length) {{
+      selectAnnotationMark(annotations[idx]);
+      return annotations[idx];
+    }}
+    return null;
+  }};
+
   wpCanvas.addEventListener("click", function(ev) {{
     const rect = wpCanvas.getBoundingClientRect();
     const padL = 32, padR = 10;
     const plotW = Math.max(1, rect.width - padL - padR);
-    const relX = Math.max(0, Math.min(1, (ev.clientX - rect.left - padL) / plotW));
+    const clickX = ev.clientX - rect.left;
+    const spanT = Math.max(1.0, DATA.max_t - DATA.min_t);
+    let bestAnn = null;
+    let bestDistPx = 6.5;
+    for (let i = 0; i < annotations.length; i++) {{
+      const a = annotations[i];
+      if (!Array.isArray(a) || a.length < 2) continue;
+      const ax0 = padL + Math.max(0, Math.min(1, (Number(a[0]) - DATA.min_t) / spanT)) * plotW;
+      const dPx = Math.abs(clickX - ax0);
+      if (dPx <= bestDistPx) {{
+        if (!bestAnn || dPx < bestDistPx - 0.5 || Number(a[4] || 0) < Number(bestAnn[4] || 0)) {{
+          bestAnn = a;
+          bestDistPx = dPx;
+        }}
+      }}
+    }}
+    if (bestAnn) {{
+      selectAnnotationMark(bestAnn);
+      return;
+    }}
+    state.selectedAnnotation = null;
+    const relX = Math.max(0, Math.min(1, (clickX - padL) / plotW));
     state.currentT = DATA.min_t + relX * (DATA.max_t - DATA.min_t);
     renderFrame(true);
   }});

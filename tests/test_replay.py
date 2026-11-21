@@ -298,12 +298,19 @@ def test_canvas_component_html_and_payload(tables):
     assert len(payload["timelines"]["wp_blue"]) == 580
     assert payload["timelines"]["wp_blue"][0][0] == 3.0
     assert 0.0 < payload["timelines"]["wp_blue"][0][1] < 1.0
-    assert payload["annotations"] == []
+    assert len(payload["annotations"]) > 0
+    ann0 = payload["annotations"][0]
+    assert len(ann0) == 5
+    assert isinstance(ann0[0], int) and isinstance(ann0[1], int) and (ann0[1] - ann0[0] == 15)
+    assert str(ann0[2]).startswith("P")
+    assert isinstance(ann0[3], str) and len(ann0[3]) > 0
+    assert isinstance(ann0[4], float)
 
     html = build_replay_component_html(payload)
     assert '<canvas id="minimap-canvas"' in html
     assert '<canvas id="wp-timeline-canvas"' in html
     assert "Blue win probability (model estimate)" in html
+    assert "WP change in this window" in html
     assert "requestAnimationFrame(tick)" in html
     assert 'id="play-pause-btn"' in html
     assert 'id="time-scrubber"' in html
@@ -351,9 +358,17 @@ window.addEventListener("load", function() {
   const objNodeAfter = document.getElementById("objectives-tbody").firstElementChild;
   const plNodeAfter = document.getElementById("players-tbody").firstElementChild;
 
+  const tAfterPlayback = Number(S.currentT.toFixed(2));
+  const clickedAnn = window.__clickAnnotationMark(0);
+  const tAfterAnnClick = Number(S.currentT);
+  const annInfoText = document.getElementById("wp-annotation-info").textContent;
+
   const res = {
     wp_series_len: D.timelines.wp_blue.length,
     annotations_len: D.annotations.length,
+    first_ann: clickedAnn,
+    t_after_ann_click: tAfterAnnClick,
+    ann_info_text: annInfoText,
     wp_title: document.getElementById("wp-chart-title").textContent,
     wp_val_start: Number(wpStart.toFixed(4)),
     wp_val_end: Number(S.currentWpBlue.toFixed(4)),
@@ -362,7 +377,7 @@ window.addEventListener("load", function() {
     recall_240_0: [mf240.x, mf240.y, mf240.mode],
     dead_405_0: [leo405.x, leo405.y, leo405.alive, leo405.mode],
     respawn_412_0: [leo412.x, leo412.y, leo412.alive, leo412.mode],
-    t_after_60_frames_at_8x: Number(S.currentT.toFixed(2)),
+    t_after_60_frames_at_8x: tAfterPlayback,
     panels_same_dom_node: (objNodeBefore === objNodeAfter) && (plNodeBefore === plNodeAfter),
     recent_box_has_text: document.getElementById("objective-timers").textContent.includes("Recent (60 s):")
   };
@@ -390,7 +405,9 @@ window.addEventListener("load", function() {
     end = dom.find("</pre>", start)
     res = json.loads(dom[start + len(tag) : end])
     assert res["wp_series_len"] == 580
-    assert res["annotations_len"] == 0
+    assert res["annotations_len"] > 0
+    assert res["t_after_ann_click"] == res["first_ann"][0]
+    assert "WP change in this window" in res["ann_info_text"]
     assert res["wp_title"] == "Blue win probability (model estimate)"
     assert 0.0 < res["wp_val_start"] < 1.0
     assert 0.0 < res["wp_val_end"] < 1.0

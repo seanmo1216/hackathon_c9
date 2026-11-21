@@ -546,3 +546,16 @@ Running log of tasks from `docs/PLAN.md` in execution order.
       | `P06_engage_with_team_ult_deficit_outnumbered` | 30,710 | `+0.05` | `+0.09` | `+0.17` | `+0.04` | `+0.11` | `+0.19` | 60s +0.06 / Obj +0.14 pts |
   - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_discovery.py -q` → `2 passed in 2.66s`.
 - **Unverified / notes:** None.
+
+---
+
+## Step G — Replay Link-Up (`annotations` on WP Timeline)
+- **Status:** pass
+- **Files changed:** `app/replay.py`, `tests/test_replay.py`, `docs/progress.md`, `docs/workflow-log.md`
+- **Acceptance check & output:**
+  - `load_game_pattern_annotations` in `app/replay.py` loads the Step F discovery output (`artifacts/discovery/pattern_windows.parquet`) for the selected game and populates `payload["annotations"]` with `[t_start, t_end, pattern_label, player_id, value_60s]` (`214` pattern windows for game `a314f0ab-93ec-4567-9eaf-db1fca0067f3`, e.g. `[195, 210, "P01_deep_isolated_in_enemy_territory", "20786", -0.0015]`).
+  - `#wp-timeline-canvas` renders each annotation as a shaded window and a small clickable mark on the top rail; clicking a mark jumps `state.currentT` to `t_start` and updates `#wp-annotation-info` with:
+    `Window [mm:ss–mm:ss] <pattern_label> — <player_name> (<ROLE> <Champion>) | WP change in this window (60s): <±X.X> WP pts (association, not cause)`.
+  - Verified in headless Microsoft Edge (`test_headless_edge_browser_playback_and_wp_timeline`) and full test suite:
+    - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `76 passed in 30.42s`.
+- **Unverified / notes:** None.
