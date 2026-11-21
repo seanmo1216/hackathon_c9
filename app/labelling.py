@@ -14,6 +14,7 @@ from app.replay import (
     PATTERN_PLAIN_TITLES,
     build_replay_component_html,
     build_replay_payload,
+    to_replay_path,
     fmt_time,
     list_games,
     load_game_tables,
@@ -285,7 +286,7 @@ def render_labelling_page(review_dir: Path | None = None) -> None:
                         ex_lines.append(
                             f"  {i}. **{ex.get('player_name', '?')}** (`{str(ex.get('role', '')).upper()}` {ex.get('champion', '')}) "
                             f"at `{fmt_time(ex.get('t_start', 0))}` (`60s: {float(ex.get('value_60s_pts', 0.0)):+.1f}` WP pts) — "
-                            f"`{ex.get('replay_link', '')}`"
+                            f"`{to_replay_path(ex.get('replay_link', ''))}`"
                         )
                     st.markdown("**3 Example Clips:**\n" + "\n".join(ex_lines))
 
@@ -321,8 +322,9 @@ def render_labelling_page(review_dir: Path | None = None) -> None:
 
 def main() -> None:
     import streamlit as st
+    from app.replay import set_page_config_once
 
-    st.set_page_config(page_title="LoL Macro Labelling & Rule Review", layout="wide")
+    set_page_config_once(page_title="LoL Macro Labelling & Rule Review", layout="wide")
     st.title("LoL Macro Habit Scouting — Multi-Person Labelling & Rule Review")
     render_labelling_page()
 

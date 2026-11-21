@@ -925,3 +925,9 @@ Running log of tasks from `docs/PLAN.md` in execution order.
 - Numbers: 266 team cells, 232 tested (n >= 15), **30 team habits flagged** (P10 forward posture vs enemy Baron 18, P08 team spread near Baron 6, P04 unspent gold 3, P11 long since reset 3). Player flags unchanged at **33**. Teams (of 44) with >= 1 confirmed team or player habit: **25** (team flags on 23, player flags on 16); 19 have none. Watch list non-empty: **110 of 280 players, 18 teams**. Replication of flagged team habits (positive ratio and negative value in both halves, n >= 5 each): odd/even 17/28 (60.7%), first/second half 12/22 (54.5%), weaker than players (78%/75%).
 - Page (`app/scouting.py`): confirmed team habits (red badge), confirmed player habits (readable column labels), watch list "Leaning, not proven" (amber badge; top 3 per team/player by shrunk expected cost), then behaviour table and clips. The heuristic callout is now a short note shown only when >= 2 players share a flag but the team cell is not confirmed.
 - Tests: `test_team_habit_flags_elevated_negative_team_only` (tests/test_habits.py), `test_watch_list_filters_and_ranking` (tests/test_scouting.py). Suite: 103 passed.
+
+## Step N.6 — One multipage app
+
+- `app/main.py` is the single entrypoint (`streamlit run app/main.py`): `st.navigation` with Scouting (`/scouting`, default), Replay (`/replay`), Labelling (`/labelling`), shared sidebar logo "C9 Macro Scouting". It sets `session_state["_multipage"]` so pages skip their own `set_page_config` (`set_page_config_once` in `app/replay.py`) and the Replay page drops its old Replay/Labelling radio.
+- Deep links are now `/replay?game_id=&t=&series_id=` (`deep_link_url`); stored legacy `?game_id=...` links in artifacts are upgraded at display time (`to_replay_path`). Scouting example clips have an "Open in Replay" link. Docs links left unchanged.
+- Tests: `tests/test_main.py` (link format, AppTest smoke of `main.py`).

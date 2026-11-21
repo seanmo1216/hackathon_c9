@@ -14,21 +14,17 @@ git clone https://github.com/cloud9esports/stl-hackathon-2026-grid-starter.git d
 
 ## Running the Replay Viewer & Multi-Person Labelling Page
 
-Launch either the Replay Viewer or the Multi-Person Labelling & Rule Review app locally:
+One app, one command. Pages: Scouting (`/scouting`, default), Replay (`/replay`), Labelling (`/labelling`):
 
 ```powershell
-# Replay Viewer (with sidebar toggle to Labelling & Rule Review)
-.\.venv\Scripts\streamlit.exe run app\replay.py --server.address 0.0.0.0 --server.port 8501
-
-# Or launch the Labelling & Rule Review page directly
-.\.venv\Scripts\streamlit.exe run app\labelling.py --server.address 0.0.0.0 --server.port 8501
+.\.venv\Scripts\streamlit.exe run app\main.py --server.address 0.0.0.0 --server.port 8501
 ```
+
+Replay deep links: `/replay?game_id=<id>&t=<seconds>&series_id=<id>`. Each page also still runs standalone (`streamlit run appeplay.py`), but then deep links on the Scouting page need `main.py`.
 
 ## Scouting page (coach view)
 
-```powershell
-.\.venv\Scripts\streamlit.exe run app\scouting.py --server.port 8502
-```
+Run `app\main.py` (above); `app\scouting.py` also runs standalone.
 
 Pick a team (default Cloud9 Kia) and optionally a player to see the 6 hand-defined macro behaviours vs the league or role average, flagged habits, and the 5 worst example clips per behaviour. Needs `artifacts/habits.json` and `artifacts/actions.parquet`. Results are associations, not causes.
 ## Giving Teammates Access Over Tailscale (Private Mesh VPN â€” No Public Hosting)
@@ -43,7 +39,7 @@ GRID data is licensed strictly for private hackathon use and must **never** be h
    *(The app also prints the detected **Streamlit Network URL** and **Tailscale URL** at the top of the page at startup.)*
 3. **Start Streamlit bound to the local/Tailscale interface:**
    ```powershell
-   .\.venv\Scripts\streamlit.exe run app\labelling.py --server.address 0.0.0.0 --server.port 8501
+   .\.venv\Scripts\streamlit.exe run app\main.py --server.address 0.0.0.0 --server.port 8501
    ```
 4. **Teammate access:** Each teammate opens `http://<host-tailscale-100.x.y.z>:8501` in their browser, enters their **Name** and **League of Legends Rank**, and clicks **Start / Resume Queue**:
    - Each labeller receives all **60 overlap windows** plus a disjoint first-come batch of **60 unique windows** from the stratified 300-window pool (v2: fight-context windows, i.e. kills within 3,000 units in the prior 20 s or a 2-death team wipe, are excluded because they are micro, not macro), shuffled in their own queue (`artifacts/review/queue_<name>_v2.json`).

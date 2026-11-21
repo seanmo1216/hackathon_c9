@@ -105,7 +105,7 @@ def test_kill_log_matches_raw_events(tables):
     assert len(row) == 1
     assert row.iloc[0]["killer_id"] == "56402" and row.iloc[0]["victim_id"] == "22026"
     assert row.iloc[0]["time"] == "06:38"
-    assert row.iloc[0]["link"] == f"?game_id={GAME}&t=398&series_id={SERIES}"
+    assert row.iloc[0]["link"] == f"/replay?game_id={GAME}&t=398&series_id={SERIES}"
     assert kl["t_seconds"].is_monotonic_increasing
     assert {"killer", "victim", "position", "time", "t_seconds", "link"} <= set(kl.columns)
     assert any(f"{r.time} kill" in label and t == r.t_seconds

@@ -82,8 +82,24 @@ def build_deep_link_query(game_id: str, t_seconds: int, series_id: str | None = 
     return q
 
 
+REPLAY_URL_PATH = "replay"  # url_path of the Replay page in app/main.py
+
+
 def deep_link_url(game_id: str, t_seconds: int, series_id: str | None = None) -> str:
-    return "?" + urlencode(build_deep_link_query(game_id, t_seconds, series_id))
+    return f"/{REPLAY_URL_PATH}?" + urlencode(build_deep_link_query(game_id, t_seconds, series_id))
+
+
+def to_replay_path(link: str) -> str:
+    """Upgrade a stored legacy '?game_id=...' link (artifacts) to the Replay page path."""
+    return f"/{REPLAY_URL_PATH}{link}" if link.startswith("?") else link
+
+
+def set_page_config_once(**kwargs: Any) -> None:
+    """set_page_config unless app/main.py (st.navigation) already did it."""
+    import streamlit as st
+
+    if not st.session_state.get("_multipage"):
+        st.set_page_config(**kwargs)
 
 
 def _first(value: str | list[str] | None) -> str | None:
@@ -2805,13 +2821,13 @@ def main() -> None:
     import streamlit as st
     import streamlit.components.v1 as components
 
-    st.set_page_config(page_title="LoL replay viewer", layout="wide")
+    set_page_config_once(page_title="LoL replay viewer", layout="wide")
     st.title("LoL replay viewer")
 
     from src.label_agreement import detect_network_urls
     net_urls = detect_network_urls(port=8501)
     st.sidebar.caption(f"Network URL: `{net_urls['network_url']}` | Tailscale: `{net_urls['tailscale_url']}`")
-    page_mode = st.sidebar.radio(
+    page_mode = "Replay Viewer" if st.session_state.get("_multipage") else st.sidebar.radio(
         "View",
         options=["Replay Viewer", "Labelling & Rule Review"],
         index=0,

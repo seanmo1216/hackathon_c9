@@ -13,7 +13,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:  # `streamlit run app/scouting.py` only puts app/ on the path
     sys.path.insert(0, str(_ROOT))
 
-from app.replay import build_replay_component_html, build_replay_payload, fmt_time, list_games, load_game_tables  # noqa: E402
+from app.replay import set_page_config_once, to_replay_path, build_replay_component_html, build_replay_payload, fmt_time, list_games, load_game_tables  # noqa: E402
 from src.config import ARTIFACTS_DIR  # noqa: E402
 from src.scouting import (BEHAVIOURS, player_behaviour_table, team_behaviour_table,  # noqa: E402
                           team_cells, team_habit_callouts, watch_list, worst_instances)
@@ -63,7 +63,7 @@ def _grey_small(df: pd.DataFrame):
 
 
 def main() -> None:
-    st.set_page_config(page_title="LoL Macro Scouting", layout="wide")
+    set_page_config_once(page_title="LoL Macro Scouting", layout="wide")
     st.title("LoL Macro Habit Scouting")
     if not (ARTIFACTS_DIR / "habits.json").exists() or not (ARTIFACTS_DIR / "actions.parquet").exists():
         st.error("artifacts/habits.json or artifacts/actions.parquet is missing. Run the habits pipeline first.")
@@ -175,7 +175,8 @@ def main() -> None:
         if st.button(f"{r.game_id[:8]} @ {fmt_time(r.t_start)} - {r.player_name} ({r.champion}) - "
                      f"60 s {r.value_60s_pts:+.1f} WP pts", key=f"clip_{i}_{r.game_id}_{r.t_start}"):
             st.session_state["clip"] = r.to_dict()
-        st.caption(f"Deep link: `{r.replay_link}`")
+        link = to_replay_path(r.replay_link)
+        st.markdown(f"[Open in Replay]({link})  \n`{link}`")
     c = st.session_state.get("clip")
     if c and str(c["team_id"]) == tid and c["game_id"] in _games():
         tb = _tables(str(c["series_id"]), str(c["game_id"]))
