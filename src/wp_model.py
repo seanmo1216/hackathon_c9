@@ -660,15 +660,197 @@ def plot_wp_curves_for_games(game_ids: list[str] | None = None,
     return paths
 
 
+def _fit_fold_xgb(train: pd.DataFrame, features: list[str], rng: np.random.RandomState):
+    import xgboost as xgb
+
+    mono = tuple(int(ALL_MONOTONE_CONSTRAINTS[c]) for c in features)
+    train = train.reset_index(drop=True)
+    oof_raw = np.full(len(train), np.nan)
+    inner_fold_id = np.full(len(train), -1, dtype=int)
+    best_iters = []
+    n_series = int(train["series_id"].nunique())
+    n_inner = min(3, n_series)
+    inner = StratifiedGroupKFold(n_splits=n_inner, shuffle=True, random_state=int(rng.randint(1 << 30)))
+    xgb_base = dict(
+        n_estimators=500,
+        learning_rate=0.03,
+        max_leaves=31,
+        max_depth=0,
+        grow_policy="lossguide",
+        min_child_weight=500,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_alpha=1.0,
+        reg_lambda=5.0,
+        monotone_constraints=mono,
+        tree_method="hist",
+        device="cuda",
+        eval_metric="logloss",
+        random_state=SEED,
+        verbosity=0,
+    )
+    for inner_k, (fit_idx, val_idx) in enumerate(
+        inner.split(train, train["blue_won"], groups=train["series_id"])
+    ):
+        fit, val = train.iloc[fit_idx], train.iloc[val_idx]
+        m = xgb.XGBClassifier(early_stopping_rounds=50, **xgb_base)
+        m.fit(
+            fit[features],
+            fit["blue_won"],
+            eval_set=[(val[features], val["blue_won"])],
+            verbose=False,
+        )
+        oof_raw[val_idx] = m.predict_proba(val[features])[:, 1]
+        inner_fold_id[val_idx] = inner_k
+        best_iters.append(getattr(m, "best_iteration", None) or 500)
+    cal = BucketCalibrator().fit(
+        oof_raw,
+        train["blue_won"].to_numpy(),
+        train["t_seconds"].to_numpy(),
+        inner_fold_id=inner_fold_id,
+    )
+    n_est = max(50, int(np.mean(best_iters) * 1.1))
+    model = xgb.XGBClassifier(**{**xgb_base, "n_estimators": n_est})
+    model.fit(train[features], train["blue_won"], verbose=False)
+    return model, cal
+
+
+def benchmark_engines(df: pd.DataFrame, n_splits: int = 5, out_dir: Path = OUT_DIR) -> dict:
+    """Step I: Benchmark LightGBM CPU (n_jobs=-1), LightGBM GPU (device='gpu'), and XGBoost CUDA."""
+    import time
+
+    features = list(WP_FEATURE_COLS)
+    df = df.reset_index(drop=True)
+    gkf = GroupKFold(n_splits=n_splits)
+    results: dict = {}
+
+    # 1. LightGBM CPU (n_jobs=-1)
+    t0 = time.perf_counter()
+    oof_lgb = pd.DataFrame({
+        "game_id": df["game_id"], "series_id": df["series_id"],
+        "t_seconds": df["t_seconds"], "blue_won": df["blue_won"],
+        "wp_raw": np.nan, "wp_pred_global": np.nan, "wp_pred": np.nan, "fold": -1,
+    })
+    rng = np.random.RandomState(SEED)
+    for k, (tr, te) in enumerate(gkf.split(df, df["blue_won"], groups=df["series_id"])):
+        train, test = df.iloc[tr], df.iloc[te]
+        model, cal = _fit_fold(train, features, LGB_PARAMS, rng)
+        raw = model.predict_proba(test[features])[:, 1]
+        t_te = test["t_seconds"].to_numpy(dtype=float)
+        oof_lgb.loc[te, "wp_raw"] = raw
+        oof_lgb.loc[te, "wp_pred_global"] = cal.predict_global(raw)
+        oof_lgb.loc[te, "wp_pred"] = cal.predict(raw, t_te)
+        oof_lgb.loc[te, "fold"] = k
+    lgb_cpu_sec = time.perf_counter() - t0
+    y = oof_lgb["blue_won"].to_numpy()
+    p_lgb = oof_lgb["wp_pred"].to_numpy()
+    cal_lgb = calibration_table(y, p_lgb)
+    results["lightgbm_cpu"] = {
+        "status": "ok",
+        "wall_clock_seconds": float(lgb_cpu_sec),
+        **metrics(y, p_lgb),
+        "max_decile_abs_error": float(cal_lgb["abs_error"].max()),
+        "max_quantile_decile_abs_error": float(cal_lgb[cal_lgb.kind == "quantile"]["abs_error"].max()),
+        "max_uniform_decile_abs_error": float(cal_lgb[cal_lgb.kind == "uniform"]["abs_error"].max()),
+        "time_buckets": time_bucket_metrics(oof_lgb, "wp_pred"),
+    }
+
+    # 2. LightGBM GPU (device="gpu")
+    t0 = time.perf_counter()
+    try:
+        oof_gpu = pd.DataFrame({
+            "game_id": df["game_id"], "series_id": df["series_id"],
+            "t_seconds": df["t_seconds"], "blue_won": df["blue_won"],
+            "wp_raw": np.nan, "wp_pred_global": np.nan, "wp_pred": np.nan, "fold": -1,
+        })
+        rng_gpu = np.random.RandomState(SEED)
+        gpu_params = {**LGB_PARAMS, "device": "gpu"}
+        for k, (tr, te) in enumerate(gkf.split(df, df["blue_won"], groups=df["series_id"])):
+            train, test = df.iloc[tr], df.iloc[te]
+            model, cal = _fit_fold(train, features, gpu_params, rng_gpu)
+            raw = model.predict_proba(test[features])[:, 1]
+            t_te = test["t_seconds"].to_numpy(dtype=float)
+            oof_gpu.loc[te, "wp_raw"] = raw
+            oof_gpu.loc[te, "wp_pred_global"] = cal.predict_global(raw)
+            oof_gpu.loc[te, "wp_pred"] = cal.predict(raw, t_te)
+            oof_gpu.loc[te, "fold"] = k
+        lgb_gpu_sec = time.perf_counter() - t0
+        p_gpu = oof_gpu["wp_pred"].to_numpy()
+        cal_gpu = calibration_table(y, p_gpu)
+        results["lightgbm_gpu"] = {
+            "status": "ok",
+            "wall_clock_seconds": float(lgb_gpu_sec),
+            **metrics(y, p_gpu),
+            "max_decile_abs_error": float(cal_gpu["abs_error"].max()),
+            "max_quantile_decile_abs_error": float(cal_gpu[cal_gpu.kind == "quantile"]["abs_error"].max()),
+            "max_uniform_decile_abs_error": float(cal_gpu[cal_gpu.kind == "uniform"]["abs_error"].max()),
+            "time_buckets": time_bucket_metrics(oof_gpu, "wp_pred"),
+        }
+    except Exception as exc:
+        results["lightgbm_gpu"] = {
+            "status": "error",
+            "wall_clock_seconds": float(time.perf_counter() - t0),
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+
+    # 3. XGBoost (tree_method="hist", device="cuda")
+    t0 = time.perf_counter()
+    try:
+        oof_xgb = pd.DataFrame({
+            "game_id": df["game_id"], "series_id": df["series_id"],
+            "t_seconds": df["t_seconds"], "blue_won": df["blue_won"],
+            "wp_raw": np.nan, "wp_pred_global": np.nan, "wp_pred": np.nan, "fold": -1,
+        })
+        rng_xgb = np.random.RandomState(SEED)
+        for k, (tr, te) in enumerate(gkf.split(df, df["blue_won"], groups=df["series_id"])):
+            train, test = df.iloc[tr], df.iloc[te]
+            model, cal = _fit_fold_xgb(train, features, rng_xgb)
+            raw = model.predict_proba(test[features])[:, 1]
+            t_te = test["t_seconds"].to_numpy(dtype=float)
+            oof_xgb.loc[te, "wp_raw"] = raw
+            oof_xgb.loc[te, "wp_pred_global"] = cal.predict_global(raw)
+            oof_xgb.loc[te, "wp_pred"] = cal.predict(raw, t_te)
+            oof_xgb.loc[te, "fold"] = k
+        xgb_sec = time.perf_counter() - t0
+        p_xgb = oof_xgb["wp_pred"].to_numpy()
+        cal_xgb = calibration_table(y, p_xgb)
+        results["xgboost_cuda"] = {
+            "status": "ok",
+            "wall_clock_seconds": float(xgb_sec),
+            **metrics(y, p_xgb),
+            "max_decile_abs_error": float(cal_xgb["abs_error"].max()),
+            "max_quantile_decile_abs_error": float(cal_xgb[cal_xgb.kind == "quantile"]["abs_error"].max()),
+            "max_uniform_decile_abs_error": float(cal_xgb[cal_xgb.kind == "uniform"]["abs_error"].max()),
+            "time_buckets": time_bucket_metrics(oof_xgb, "wp_pred"),
+        }
+    except Exception as exc:
+        results["xgboost_cuda"] = {
+            "status": "error",
+            "wall_clock_seconds": float(time.perf_counter() - t0),
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "speed_benchmark.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    return results
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--series", nargs="*", help="restrict to these series ids (small test)")
     ap.add_argument("--out", type=Path, default=OUT_DIR)
     ap.add_argument("--splits", type=int, default=5)
+    ap.add_argument("--benchmark", action="store_true", help="run Step I speed benchmark")
     a = ap.parse_args()
     df = load_features()
     if a.series:
         df = select_games(df, a.series)
+    if a.benchmark:
+        res = benchmark_engines(df, n_splits=a.splits, out_dir=a.out)
+        print(json.dumps(res, indent=2))
+        return
     s = run(df, a.out, a.splits)
     print(json.dumps({k: s[k] for k in ["n_rows", "n_games", "models",
                                         "lightgbm_beats_gold_baseline_logloss",

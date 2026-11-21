@@ -599,3 +599,27 @@ Running log of tasks from `docs/PLAN.md` in execution order.
      - Note on why `0-10 min` uniform max error is `9.11 pts` while all 10 `0-10 min` equal-count quantile deciles (`34,726` rows each) are `<= 2.38 pts`: in the first 10 minutes of a game, predicted WP rarely leaves `[0.20, 0.85]`; only `79` rows (`0.02%`) fall in `[0.0, 0.1)` and `1,431` rows (`0.41%`) fall in `[0.1, 0.2)`. Without the artificial `0.201` floor clip, those sparse tail bins are reported honestly.
   - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_model.py -q` → `11 passed in 3.57s`.
 - **Unverified / notes:** None.
+
+---
+
+## Step I — Speed Benchmark (CPU vs RTX 4070)
+- **Status:** pass
+- **Files changed:** `src/wp_model.py`, `tests/test_wp_model.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/wp_model/speed_benchmark.json` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m src.wp_model --benchmark`
+  - **Full 5-fold series-grouped CV benchmark (`1,145,775` rows, `1,737` games, `744` series, `52` features, inner 3-fold `StratifiedGroupKFold` + nested `BucketCalibrator`):**
+    | Engine | Status | Wall-Clock Time | Speedup vs CPU | Log Loss | Brier | ROC AUC | Overall Max Decile Error |
+    |---|---|---:|---:|---:|---:|---:|---:|
+    | **1. LightGBM CPU (`n_jobs=-1`)** | **ok** | **`103.85 s`** | **`1.00x`** | **`0.5210` (`0.521044`)** | **`0.1779` (`0.177873`)** | **`0.8053`** | **`1.30 pts` (`0.91 pts` quantile)** |
+    | **2. LightGBM GPU (`device="gpu"`)** | **error** | `2.28 s` (to error) | — | — | — | — | Error: `LightGBMError: GPU Tree Learner was not enabled in this build. Please recompile with CMake option -DUSE_GPU=1` |
+    | **3. XGBoost GPU (`tree_method="hist", device="cuda"`)** | **ok** | `87.98 s` | `1.18x` | `0.5214` (`0.521372`) | `0.1779` (`0.177878`) | `0.8055` | `1.23 pts` (`1.23 pts` quantile) |
+  - **Per-bucket comparison (LightGBM CPU vs XGBoost CUDA):**
+    | Game-Time Bucket | Engine | Log Loss | Brier | ROC AUC | Max Quantile Decile Error | Max Uniform Decile Error | Max Overall Decile Error |
+    |---|---|---:|---:|---:|---:|---:|---:|
+    | `0-10 min` (`347,257` rows) | LightGBM CPU<br>XGBoost CUDA | `0.6626`<br>`0.6627` | `0.2355`<br>`0.2355` | `0.6267`<br>`0.6273` | `2.38 pts`<br>`2.46 pts` | `9.11 pts`<br>`8.40 pts` | `9.11 pts`<br>`8.40 pts` |
+    | `10-20 min` (`347,200` rows) | LightGBM CPU<br>XGBoost CUDA | `0.5427`<br>`0.5427` | `0.1847`<br>`0.1847` | `0.7924`<br>`0.7924` | `1.87 pts`<br>`1.80 pts` | `1.98 pts`<br>`2.11 pts` | `1.98 pts`<br>`2.11 pts` |
+    | `20-30 min` (`321,593` rows) | LightGBM CPU<br>XGBoost CUDA | `0.3880`<br>`0.3884` | `0.1259`<br>`0.1259` | `0.9036`<br>`0.9035` | `1.45 pts`<br>`1.88 pts` | `2.35 pts`<br>`2.31 pts` | `2.35 pts`<br>`2.31 pts` |
+    | `30+ min` (`129,725` rows) | LightGBM CPU<br>XGBoost CUDA | `0.4142`<br>`0.4158` | `0.1343`<br>`0.1341` | `0.8907`<br>`0.8905` | **`3.04 pts`**<br>`4.04 pts` | `2.88 pts`<br>`2.90 pts` | **`3.04 pts`**<br>`4.04 pts` |
+  - **Decision:** **Keep LightGBM on CPU (`n_jobs=-1`)** as the production model. `lightgbm_gpu` is not compiled into the standard Windows wheel, and `xgboost_cuda` (`87.98 s` vs `103.85 s`) is only `1.18x` faster (`< 2.0x` required threshold), has slightly worse log loss (`0.521372` vs `0.521044`), and has worse `30+ min` quantile decile error (`4.04 pts` vs Step H's `3.04 pts`).
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_model.py -q` → `12 passed`.
+- **Unverified / notes:** None.

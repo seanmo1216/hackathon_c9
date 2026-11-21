@@ -140,3 +140,12 @@ def test_full_calibration_within_3pts():
         assert "max_decile_abs_error" in b
         assert "max_quantile_decile_abs_error" in b
         assert "max_uniform_decile_abs_error" in b
+
+
+def test_speed_benchmark_artifact():
+    p = OUT / "speed_benchmark.json"
+    assert p.exists()
+    b = json.loads(p.read_text(encoding="utf-8"))
+    assert set(b) == {"lightgbm_cpu", "lightgbm_gpu", "xgboost_cuda"}
+    assert b["lightgbm_cpu"]["status"] == "ok"
+    assert b["xgboost_cuda"]["status"] == "ok"
