@@ -667,3 +667,40 @@ Running log of tasks from `docs/PLAN.md` in execution order.
      - Kept the 30-feature monotonic production model (`log_loss = 0.521044`) and regenerated the 5 WP plots, window values (`15 s`, `60 s`, `until-objective`), heatmaps, and discovery report (`artifacts/discovery/discovery_report.md`) so all downstream artifacts match the honest Step H / Step J OOF predictions.
   - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `78 passed`.
 - **Unverified / notes:** None.
+
+---
+
+## Step K — Feature Importance (Grouped Permutation & Mean `|SHAP|` by Game-Time Bucket)
+- **Status:** pass
+- **Files changed:** `src/wp_importance.py`, `tests/test_wp_model.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/wp_model/importance/{grouped_permutation_importance.csv,shap_by_time_bucket.csv,shap_by_time_bucket.png,importance_report.md,importance.json}` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m src.wp_importance`
+  1. **Step K.1 Grouped Permutation Importance on Held-Out Series-Grouped Folds (`n_repeats = 3`, baseline log loss = `0.5210`):**
+     | Rank | Group | Features (`n`) | Baseline Log Loss | Permuted Log Loss | Log Loss Increase (`ΔLogLoss ± SD`) | Brier Increase (`ΔBrier`) | ROC AUC Drop (`-ΔAUC`) |
+     |---:|---|---:|---:|---:|---:|---:|---:|
+     | 1 | `resources` | 6 | `0.5210` | `0.7749` | **`+0.2538`** (`±0.0008`) | `+0.0884` | `-0.1985` |
+     | 2 | `objectives` | 19 | `0.5210` | `0.5675` | **`+0.0465`** (`±0.0001`) | `+0.0167` | `-0.0368` |
+     | 3 | `kills_deaths` | 3 | `0.5210` | `0.5295` | **`+0.0084`** (`±0.0001`) | `+0.0029` | `-0.0062` |
+     | 4 | `timers` | 3 | `0.5210` | `0.5215` | **`+0.0005`** (`±0.0000`) | `+0.0002` | `-0.0006` |
+     | 5 | `positional` | 18 | `0.5210` | `0.5211` | **`+0.0001`** (`+0.000085`) | `+0.0000` | `-0.0001` |
+     | 6 | `champion_state` | 2 | `0.5210` | `0.5210` | **`-0.0000`** (`-0.000007`) | `-0.0000` | `-0.0000` |
+  2. **Step K.2 Top 15 Features by Mean `|SHAP|` Across Game-Time Buckets (Full 52-Feature Table in `artifacts/wp_model/importance/shap_by_time_bucket.csv` & Chart in `shap_by_time_bucket.png`):**
+     | Rank | Feature | Group | Overall Mean `|SHAP|` | `0-10 min` | `10-20 min` | `20-30 min` | `30+ min` |
+     |---:|---|---|---:|---:|---:|---:|---:|
+     | 1 | `gold_diff` | `resources` | `0.4572` | `0.1853` | `0.4217` | `0.5986` | `0.6231` |
+     | 2 | `level_diff` | `resources` | `0.3301` | `0.0938` | `0.1897` | `0.5295` | `0.5073` |
+     | 3 | `gold_diff_ratio` | `resources` | `0.2995` | `0.1992` | `0.2846` | `0.3927` | `0.3215` |
+     | 4 | `dragons_diff` | `objectives` | `0.2897` | `0.0659` | `0.2618` | `0.4227` | `0.4086` |
+     | 5 | `xp_diff` | `resources` | `0.1723` | `0.0535` | `0.1376` | `0.2250` | `0.2733` |
+     | 6 | `kills_diff` | `kills_deaths` | `0.1023` | `0.0412` | `0.0678` | `0.1532` | `0.1472` |
+     | 7 | `respawn_timer_diff` | `kills_deaths` | `0.0686` | `0.0023` | `0.0201` | `0.0857` | `0.1664` |
+     | 8 | `grubs_diff` | `objectives` | `0.0584` | `0.0341` | `0.0678` | `0.0651` | `0.0668` |
+     | 9 | `mountain_drake_diff` | `objectives` | `0.0480` | `0.0180` | `0.0438` | `0.0625` | `0.0677` |
+     | 10 | `plates_diff` | `objectives` | `0.0457` | `0.0171` | `0.0453` | `0.0573` | `0.0631` |
+     | 11 | `hextech_drake_diff` | `objectives` | `0.0430` | `0.0133` | `0.0386` | `0.0582` | `0.0619` |
+     | 12 | `cloud_drake_diff` | `objectives` | `0.0392` | `0.0168` | `0.0309` | `0.0518` | `0.0574` |
+     | 13 | `soul_diff` | `objectives` | `0.0361` | `0.0128` | `0.0132` | `0.0305` | `0.0879` |
+     | 14 | `ocean_drake_diff` | `objectives` | `0.0299` | `0.0083` | `0.0273` | `0.0427` | `0.0411` |
+     | 15 | `chemtech_drake_diff` | `objectives` | `0.0238` | `0.0146` | `0.0245` | `0.0277` | `0.0285` |
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_model.py -q` → `14 passed`.
+- **Unverified / notes:** None.

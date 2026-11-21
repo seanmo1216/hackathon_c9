@@ -159,3 +159,21 @@ def test_objective_check_artifact():
     data = json.loads(js.read_text(encoding="utf-8"))
     assert "unconstrained" in data and "step_j2_constrained" in data and "reality" in data
     assert data["step_h_prev"]["metrics"]["log_loss"] < data["unconstrained"]["metrics"]["log_loss"]
+
+
+def test_importance_artifacts():
+    imp_dir = OUT / "importance"
+    for f in [
+        "grouped_permutation_importance.csv",
+        "shap_by_time_bucket.csv",
+        "shap_by_time_bucket.png",
+        "importance_report.md",
+        "importance.json",
+    ]:
+        p = imp_dir / f
+        assert p.exists() and p.stat().st_size > 0, f
+    perm = pd.read_csv(imp_dir / "grouped_permutation_importance.csv")
+    assert set(perm["group"]) == {"resources", "objectives", "kills_deaths", "timers", "positional", "champion_state"}
+    assert perm.iloc[0]["group"] == "resources"
+    shap_df = pd.read_csv(imp_dir / "shap_by_time_bucket.csv")
+    assert len(shap_df) == 52
