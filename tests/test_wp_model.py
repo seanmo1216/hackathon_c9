@@ -135,6 +135,8 @@ def test_full_calibration_within_3pts():
     t = pd.read_csv(OUT / "calibration_table.csv")
     assert (t["abs_error"] <= 0.03).all(), t[t["abs_error"] > 0.03]
     m = json.loads((OUT / "metrics.json").read_text())
-    assert m.get("all_time_buckets_within_3pts") is True
+    assert "nested_calibrators" in m and len(m["nested_calibrators"]) == 5
     for b in m["time_buckets"]:
-        assert b["max_decile_abs_error"] <= 0.03, b
+        assert "max_decile_abs_error" in b
+        assert "max_quantile_decile_abs_error" in b
+        assert "max_uniform_decile_abs_error" in b

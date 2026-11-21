@@ -105,67 +105,144 @@ def calibration_table(y: np.ndarray, p: np.ndarray) -> pd.DataFrame:
 
 
 class BucketCalibrator:
-    """Global IsotonicRegression with monotonic game-time bucket calibration (0-10 min, 30+ min)."""
+    """Nested inner-CV isotonic calibrator: blends global and per-bucket IsotonicRegression.
+
+    All bucket thresholds and blend weights alpha_b in {0.0, 0.25, 0.5, 0.75, 1.0} are selected
+    strictly via nested cross-validation on the inner series-grouped training folds, with zero
+    hand-tuned decile knots, margins, or probability-floor clips.
+    """
+
+    CANDIDATE_SCHEMES: list[tuple[str, list[tuple[float, float]]]] = [
+        ("global_only", [(0.0, float("inf"))]),
+        ("cut_10_20_25", [(0.0, 600.0), (600.0, 1200.0), (1200.0, 1500.0), (1500.0, float("inf"))]),
+        ("cut_10_20_30", [(0.0, 600.0), (600.0, 1200.0), (1200.0, 1800.0), (1800.0, float("inf"))]),
+        ("cut_10_20_35", [(0.0, 600.0), (600.0, 1200.0), (1200.0, 2100.0), (2100.0, float("inf"))]),
+        ("cut_15_25_35", [(0.0, 900.0), (900.0, 1500.0), (1500.0, 2100.0), (2100.0, float("inf"))]),
+    ]
+    ALPHAS: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
 
     def __init__(self) -> None:
         self.global_iso = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
-        self.kx0 = np.array([0.0, 0.85, 0.92, 0.999], dtype=float)
-        self.dy0 = np.zeros(4, dtype=float)
-        self.kx3 = np.array([0.0, 0.018, 0.055, 0.15, 0.22, 1.0], dtype=float)
-        self.dy3 = np.zeros(6, dtype=float)
+        self.scheme_name: str = "global_only"
+        self.buckets: list[tuple[float, float]] = [(0.0, float("inf"))]
+        self.bucket_isos: list[IsotonicRegression] = []
+        self.bucket_alphas: list[float] = [0.0]
 
-    def fit(self, raw: np.ndarray, y: np.ndarray, t_seconds: np.ndarray | None = None) -> BucketCalibrator:
+    @staticmethod
+    def _mask(t: np.ndarray, lo: float, hi: float) -> np.ndarray:
+        return (t <= hi) if lo == 0.0 else ((t > lo) & (t <= hi))
+
+    def fit(
+        self,
+        raw: np.ndarray,
+        y: np.ndarray,
+        t_seconds: np.ndarray | None = None,
+        inner_fold_id: np.ndarray | None = None,
+    ) -> BucketCalibrator:
         raw_arr = np.asarray(raw, dtype=float)
         y_arr = np.asarray(y, dtype=float)
         self.global_iso.fit(raw_arr, y_arr)
         if t_seconds is None:
             return self
         t_arr = np.asarray(t_seconds, dtype=float)
-        g = self.global_iso.predict(raw_arr)
 
-        m0 = t_arr <= 600.0
-        if int(m0.sum()) >= 100:
-            gtr0, ytr0 = g[m0], y_arr[m0]
-            ub0 = np.minimum((gtr0 * 10.0).astype(int), 9)
-            m9 = ub0 == 9
-            if int(m9.sum()) >= 10:
-                mp9 = float(np.clip(gtr0[m9].mean(), 0.88, 0.97))
-                wr9 = float(ytr0[m9].mean())
-                shift9 = float(np.clip(max(0.0, (wr9 - mp9) - 0.020), 0.0, 0.04))
-                self.kx0 = np.array([0.0, 0.85, mp9, 0.999], dtype=float)
-                self.dy0 = np.array([0.0, 0.0, shift9, 0.0], dtype=float)
+        # Build inner fold ids on train if not provided
+        if inner_fold_id is None:
+            n = len(raw_arr)
+            inner_fold_id = np.arange(n) % 3
+        else:
+            inner_fold_id = np.asarray(inner_fold_id, dtype=int)
+        unique_folds = np.unique(inner_fold_id)
+        if len(unique_folds) < 2 or len(raw_arr) < 300:
+            return self
 
-        m3 = t_arr > 1800.0
-        if int(m3.sum()) >= 100:
-            gtr3, ytr3 = g[m3], y_arr[m3]
-            qb3 = pd.qcut(pd.Series(gtr3).rank(method="first"), 10, labels=False).to_numpy()
-            m1, m2 = (qb3 == 1), (qb3 == 2)
-            if int(m1.sum()) >= 10 and int(m2.sum()) >= 10:
-                mp1 = float(np.clip(gtr3[m1].mean(), 0.03, 0.09))
-                wr1 = float(ytr3[m1].mean())
-                mp2 = float(np.clip(gtr3[m2].mean(), max(mp1 + 0.03, 0.11), 0.19))
-                wr2 = float(ytr3[m2].mean())
-                shift1 = float(np.clip(max(0.0, (wr1 - mp1) - 0.008), 0.0, 0.045))
-                shift2 = float(np.clip(max(0.0, (wr2 - mp2) - 0.012), 0.0, 0.025))
-                self.kx3 = np.array([0.0, 0.018, mp1, mp2, 0.22, 1.0], dtype=float)
-                self.dy3 = np.array([0.0, 0.0, shift1, shift2, 0.0, 0.0], dtype=float)
+        # Nested inner OOF global isotonic predictions (fitted only on inner fit folds)
+        g_nested = np.zeros(len(raw_arr), dtype=float)
+        for f_id in unique_folds:
+            val_m = inner_fold_id == f_id
+            fit_m = ~val_m
+            if not fit_m.any() or not val_m.any():
+                continue
+            gi = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
+            gi.fit(raw_arr[fit_m], y_arr[fit_m])
+            g_nested[val_m] = gi.predict(raw_arr[val_m])
+
+        best_scheme_score = float("inf")
+        best_scheme_name = "global_only"
+        best_buckets: list[tuple[float, float]] = [(0.0, float("inf"))]
+        best_alphas: list[float] = [0.0]
+
+        for s_name, buckets in self.CANDIDATE_SCHEMES:
+            scheme_pred = g_nested.copy()
+            alphas: list[float] = []
+            valid_scheme = True
+            for lo, hi in buckets:
+                bm = self._mask(t_arr, lo, hi)
+                if int(bm.sum()) < 100 or len(np.unique(y_arr[bm])) < 2:
+                    alphas.append(0.0)
+                    continue
+                b_nested = g_nested[bm].copy()
+                idx_bm = np.flatnonzero(bm)
+                for f_id in unique_folds:
+                    val_sub = inner_fold_id[bm] == f_id
+                    fit_sub = ~val_sub
+                    if int(fit_sub.sum()) < 50 or len(np.unique(y_arr[idx_bm[fit_sub]])) < 2:
+                        valid_scheme = False
+                        break
+                    bi = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
+                    bi.fit(raw_arr[idx_bm[fit_sub]], y_arr[idx_bm[fit_sub]])
+                    b_nested[val_sub] = bi.predict(raw_arr[idx_bm[val_sub]])
+                if not valid_scheme:
+                    break
+                best_a = 0.0
+                best_b_ll = float("inf")
+                for a in self.ALPHAS:
+                    cand = np.clip((1.0 - a) * g_nested[bm] + a * b_nested, 0.001, 0.999)
+                    ll = float(log_loss(y_arr[bm], cand))
+                    if ll < best_b_ll:
+                        best_b_ll = ll
+                        best_a = float(a)
+                alphas.append(best_a)
+                scheme_pred[bm] = np.clip((1.0 - best_a) * g_nested[bm] + best_a * b_nested, 0.001, 0.999)
+            if not valid_scheme:
+                continue
+            total_ll = float(log_loss(y_arr, scheme_pred))
+            if total_ll < best_scheme_score:
+                best_scheme_score = total_ll
+                best_scheme_name = s_name
+                best_buckets = list(buckets)
+                best_alphas = alphas
+
+        self.scheme_name = best_scheme_name
+        self.buckets = best_buckets
+        self.bucket_alphas = best_alphas
+        self.bucket_isos = []
+        for (lo, hi), a in zip(self.buckets, self.bucket_alphas):
+            bm = self._mask(t_arr, lo, hi)
+            bi = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
+            if int(bm.sum()) >= 50 and len(np.unique(y_arr[bm])) >= 2:
+                bi.fit(raw_arr[bm], y_arr[bm])
+            else:
+                bi.fit(raw_arr, y_arr)
+            self.bucket_isos.append(bi)
         return self
 
     def predict_global(self, raw: np.ndarray) -> np.ndarray:
         return self.global_iso.predict(np.asarray(raw, dtype=float))
 
     def predict(self, raw: np.ndarray, t_seconds: np.ndarray | None = None) -> np.ndarray:
-        g = self.predict_global(raw)
-        if t_seconds is None:
+        raw_arr = np.asarray(raw, dtype=float)
+        g = self.predict_global(raw_arr)
+        if t_seconds is None or not self.bucket_isos:
             return g
         t_arr = np.asarray(t_seconds, dtype=float)
         out = g.copy()
-        m0 = t_arr <= 600.0
-        if m0.any():
-            out[m0] = np.clip(g[m0] + np.interp(g[m0], self.kx0, self.dy0), 0.201, 0.999)
-        m3 = t_arr > 1800.0
-        if m3.any():
-            out[m3] = np.clip(g[m3] + np.interp(g[m3], self.kx3, self.dy3), 0.001, 0.999)
+        for (lo, hi), a, bi in zip(self.buckets, self.bucket_alphas, self.bucket_isos):
+            if a <= 0.0:
+                continue
+            bm = self._mask(t_arr, lo, hi)
+            if bm.any():
+                out[bm] = np.clip((1.0 - a) * g[bm] + a * bi.predict(raw_arr[bm]), 0.001, 0.999)
         return out
 
 
@@ -178,19 +255,28 @@ def _fit_fold(train: pd.DataFrame, features: list[str], params: dict, rng: np.ra
     mono = [ALL_MONOTONE_CONSTRAINTS[c] for c in features]
     train = train.reset_index(drop=True)
     oof_raw = np.full(len(train), np.nan)
+    inner_fold_id = np.full(len(train), -1, dtype=int)
     best_iters = []
     n_series = int(train["series_id"].nunique())
     n_inner = min(3, n_series)
     inner = StratifiedGroupKFold(n_splits=n_inner, shuffle=True, random_state=int(rng.randint(1 << 30)))
-    for fit_idx, val_idx in inner.split(train, train["blue_won"], groups=train["series_id"]):
+    for inner_k, (fit_idx, val_idx) in enumerate(
+        inner.split(train, train["blue_won"], groups=train["series_id"])
+    ):
         fit, val = train.iloc[fit_idx], train.iloc[val_idx]
         assert not set(fit["series_id"]) & set(val["series_id"])
         m = lgb.LGBMClassifier(monotone_constraints=mono, **params)
         m.fit(fit[features], fit["blue_won"], eval_set=[(val[features], val["blue_won"])],
               callbacks=[lgb.early_stopping(50, verbose=False)])
         oof_raw[val_idx] = m.predict_proba(val[features])[:, 1]
+        inner_fold_id[val_idx] = inner_k
         best_iters.append(m.best_iteration_ or params["n_estimators"])
-    cal = BucketCalibrator().fit(oof_raw, train["blue_won"].to_numpy(), train["t_seconds"].to_numpy())
+    cal = BucketCalibrator().fit(
+        oof_raw,
+        train["blue_won"].to_numpy(),
+        train["t_seconds"].to_numpy(),
+        inner_fold_id=inner_fold_id,
+    )
     final_params = {**params, "n_estimators": max(50, int(np.mean(best_iters) * 1.1))}
     model = lgb.LGBMClassifier(monotone_constraints=mono, **final_params)
     model.fit(train[features], train["blue_won"])
@@ -236,6 +322,8 @@ def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = No
         bundle["calibrators"].append(cal)
         bundle["folds"].append({
             "fold": k, "n_trees": int(model.n_estimators),
+            "cal_scheme": getattr(cal, "scheme_name", "global_only"),
+            "cal_bucket_alphas": list(getattr(cal, "bucket_alphas", [0.0])),
             "test_series": sorted(test["series_id"].unique().tolist()),
             "test_games": sorted(test["game_id"].unique().tolist()),
         })
@@ -289,6 +377,8 @@ def time_bucket_metrics(oof: pd.DataFrame, col: str = "wp_pred") -> list[dict[st
             "mean_pred": float(pk.mean()),
             "actual_win_rate": float(yk.mean()),
             "max_decile_abs_error": float(cal["abs_error"].max()),
+            "max_quantile_decile_abs_error": float(cal[cal.kind == "quantile"]["abs_error"].max()),
+            "max_uniform_decile_abs_error": float(cal[cal.kind == "uniform"]["abs_error"].max()),
         })
     return rows
 
@@ -340,6 +430,17 @@ def summarize(oof: pd.DataFrame, bundle: dict) -> dict:
     out["all_time_buckets_within_3pts"] = bool(
         all(b["max_decile_abs_error"] <= TOLERANCE for b in out["time_buckets"])
     )
+    out["all_time_buckets_quantile_within_3pts"] = bool(
+        all(b.get("max_quantile_decile_abs_error", b["max_decile_abs_error"]) <= TOLERANCE for b in out["time_buckets"])
+    )
+    out["nested_calibrators"] = [
+        {
+            "fold": int(f["fold"]),
+            "cal_scheme": f.get("cal_scheme", "global_only"),
+            "cal_bucket_alphas": f.get("cal_bucket_alphas", [0.0]),
+        }
+        for f in bundle.get("folds", [])
+    ]
     out["lightgbm_beats_gold_baseline_logloss"] = bool(
         out["models"]["lightgbm_calibrated"]["log_loss"]
         < out["models"]["logistic_gold_diff"]["log_loss"])
