@@ -327,3 +327,42 @@ Running log of tasks from `docs/PLAN.md` in execution order.
     4. **Side panels do not fade or unmount:** Verified `objNodeBefore === objNodeAfter` and `plNodeBefore === plNodeAfter` (`panels_same_dom_node=True`) and `Recent (60 s):` updates in-place inside `#objective-timers`.
   - **Map background asset flag (Phase 5 note):** `app/replay.py` uses `app/assets/summoners_rift.png` (`512x512` PNG, `502,690` bytes, standard Summoner's Rift `map11.png` minimap texture from Riot Data Dragon) with a programmatic fallback if absent. **Flagged as a Riot/League asset for Phase 5 review/replacement.**
 - **Unverified / notes:** None.
+
+---
+
+## Step D — Phase 4 Tasks (4.1, 4.2, 4.5, 4.6)
+
+### Task 4.1 — 15 s windows per player and window values (`src/windows.py`)
+- **Status:** pass
+- **Files changed:** `src/windows.py`, `tests/test_windows.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/windows.parquet` (git-ignored), `artifacts/windows_summary.json` (git-ignored), `artifacts/windows_report.md` (git-ignored)
+- **Acceptance check & output:**
+  - Small 3-game test (`.\.venv\Scripts\python.exe -m src.windows --series 2754338`): `3,880` player windows across 3 games, mean value = `0.0000` WP pts (`+0.1123` WP pts on Blue side), SD = `6.0197` WP pts, mean consecutive 3 s `|ΔWP|` = `1.1702` WP pts.
+  - Full run across all `1,737` games (`744` series, `282` players): `2,267,440` non-overlapping 15 s player windows (`t_start % 15 == 0`, `t_end = t_start + 15`).
+  - **Calibration check:**
+    - Overall mean window value: `+0.000000` (`+0.0000` WP pts)
+    - Blue-side mean window value: `+0.000056` (`+0.0056` WP pts)
+    - Red-side mean window value: `-0.000056` (`-0.0056` WP pts)
+  - **Distribution of 15 s window values (`value = WP(end) - WP(start)` from player's team view):**
+    | Metric | Probability (`[-1, 1]`) | WP Points (`× 100`, stride=15s) | WP Points (`× 100`, stride=3s) |
+    |---|---:|---:|---:|
+    | Count (player-windows) | 2,267,440 | 2,267,440 | 11,370,900 |
+    | Mean | +0.000000 | +0.0000 | +0.0000 |
+    | SD (std) | 0.055000 | 5.5000 | 5.5302 |
+    | Mean `|value|` | 0.032118 | 3.2118 | 3.2244 |
+    | Min | -0.700903 | -70.0903 | -73.9596 |
+    | p01 (1st pct) | -0.168751 | -16.8751 | -17.0377 |
+    | p05 (5th pct) | -0.085456 | -8.5456 | -8.5988 |
+    | p10 (10th pct) | -0.054501 | -5.4501 | -5.4766 |
+    | p25 (25th pct) | -0.017032 | -1.7032 | -1.7073 |
+    | p50 (Median) | +0.000000 | +0.0000 | +0.0000 |
+    | p75 (75th pct) | +0.017032 | +1.7032 | +1.7073 |
+    | p90 (90th pct) | +0.054501 | +5.4501 | +5.4766 |
+    | p95 (95th pct) | +0.085456 | +8.5456 | +8.5988 |
+    | p99 (99th pct) | +0.168751 | +16.8751 | +17.0377 |
+    | Max | +0.700903 | +70.0903 | +73.9596 |
+  - **Consecutive 3 s WP change noise check (`|WP(t+3) - WP(t)|` across `1,144,038` consecutive 3 s pairs):**
+    - Mean `|WP(t+3) - WP(t)|`: `0.012394` (`1.2394` WP pts)
+    - Signed SD of `WP(t+3) - WP(t)`: `0.031686` (`3.1686` WP pts)
+    - Percentiles of `|WP(t+3) - WP(t)|` (WP pts): `p50 = 0.0000`, `p75 = 1.0727`, `p90 = 4.1650`, `p95 = 6.5584`, `p99 = 14.4764`, `max = 57.5567`.
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_windows.py -q` → `2 passed in 0.45s`.
+- **Unverified / notes:** Per-instance 15 s window SD is `5.50` WP pts (smaller than the `8` WP pts initial rule-of-thumb in `AGENTS.md §5`).
