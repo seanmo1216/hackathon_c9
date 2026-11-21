@@ -623,3 +623,47 @@ Running log of tasks from `docs/PLAN.md` in execution order.
   - **Decision:** **Keep LightGBM on CPU (`n_jobs=-1`)** as the production model. `lightgbm_gpu` is not compiled into the standard Windows wheel, and `xgboost_cuda` (`87.98 s` vs `103.85 s`) is only `1.18x` faster (`< 2.0x` required threshold), has slightly worse log loss (`0.521372` vs `0.521044`), and has worse `30+ min` quantile decile error (`4.04 pts` vs Step H's `3.04 pts`).
   - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_model.py -q` → `12 passed`.
 - **Unverified / notes:** None.
+
+---
+
+## Step J — Rare Objectives (`elder_active`, `soul`, `baron_active`) & Monotonic Constraints
+- **Status:** pass
+- **Files changed:** `src/objective_check.py`, `src/wp_model.py`, `tests/test_wp_model.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/wp_model/{objective_check.md,objective_check.json,plots/*.png}`, `artifacts/{windows,window_features}.parquet`, `artifacts/heatmaps/*`, `artifacts/discovery/*` (git-ignored)
+- **Acceptance check & output:**
+  - Full report written to `artifacts/wp_model/objective_check.md`.
+  1. **Step J.1.A What-If Analysis (Removing Objective from Focal Team Holding It, `2,291,550` team-perspective rows across `1,737` games):**
+     | Objective | Reset Mode | Gold Bucket | Focal Team-Rows | Games | Unconstrained Drop (WP pts) | Constrained 24-Feat Drop (WP pts) | Production Constrained 30-Feat Drop (WP pts) | Mean WP With → Without (Prod) |
+     |---|---|---|---:|---:|---:|---:|---:|---|
+     | `elder_active` | `single_feature` / `full_objective_state` | ALL | 6,228 | 162 | `-0.02` / `-0.02` | `+0.07` / `+0.15` | **`+0.13` / `+0.27`** | `73.68% → 73.55%` / `73.40%` |
+     | `elder_active` | `single_feature` / `full_objective_state` | `behind > 2,000` | 886 | 30 | `+0.00` / `+0.00` | `+0.09` / `+0.18` | **`+0.14` / `+0.23`** | `34.68% → 34.54%` / `34.46%` |
+     | `elder_active` | `single_feature` / `full_objective_state` | `within ±2,000` | 1,298 | 62 | `-0.03` / `-0.03` | `+0.09` / `+0.15` | **`+0.12` / `+0.33`** | `54.41% → 54.29%` / `54.08%` |
+     | `elder_active` | `single_feature` / `full_objective_state` | `ahead > 2,000` | 4,044 | 135 | `-0.02` / `-0.02` | `+0.05` / `+0.13` | **`+0.13` / `+0.27`** | `88.40% → 88.27%` / `88.13%` |
+     | `soul` | `single_feature` / `full_objective_state` | ALL | 78,924 | 795 | `+2.17` / `+4.37` | `+1.82` / `+4.14` | **`+1.80` / `+4.18`** | `86.44% → 84.64%` / `82.26%` |
+     | `soul` | `single_feature` / `full_objective_state` | `behind > 2,000` | 9,815 | 141 | `+7.55` / `+12.33` | `+4.89` / `+10.03` | **`+4.77` / `+10.26`** | `45.02% → 40.25%` / `34.76%` |
+     | `soul` | `single_feature` / `full_objective_state` | `within ±2,000` | 14,735 | 311 | `+4.22` / `+8.85` | `+3.38` / `+7.86` | **`+3.34` / `+7.90`** | `77.68% → 74.34%` / `69.78%` |
+     | `soul` | `single_feature` / `full_objective_state` | `ahead > 2,000` | 54,374 | 730 | `+0.65` / `+1.72` | `+0.84` / `+2.06` | **`+0.84` / `+2.07`** | `96.30% → 95.45%` / `94.22%` |
+     | `baron_active` | `single_feature` / `full_objective_state` | ALL | 110,722 | 1,569 | `+0.01` / `+0.01` | `+0.01` / `+0.13` | **`+0.02` / `+0.20`** | `80.65% → 80.63%` / `80.45%` |
+     | `baron_active` | `single_feature` / `full_objective_state` | `behind > 2,000` | 7,443 | 229 | `+0.01` / `+0.05` | `+0.02` / `+0.20` | **`+0.04` / `+0.32`** | `24.49% → 24.45%` / `24.17%` |
+     | `baron_active` | `single_feature` / `full_objective_state` | `within ±2,000` | 20,134 | 549 | `+0.01` / `+0.01` | `+0.02` / `+0.27` | **`+0.03` / `+0.39`** | `57.34% → 57.31%` / `56.95%` |
+     | `baron_active` | `single_feature` / `full_objective_state` | `ahead > 2,000` | 83,145 | 1,484 | `+0.01` / `+0.00` | `+0.01` / `+0.09` | **`+0.01` / `+0.14`** | `91.32% → 91.31%` / `91.18%` |
+  2. **Step J.1.B Reality Check (Actual Win Rate Holding vs Not Holding Objective with 95% Wilson CIs):**
+     - **Elder Dragon (`30+ min`):**
+       - `behind > 2,000`: Held `51.6%` (`[34.8%, 68.0%]`, `31` team-games, `870` rows) vs Not Held `16.3%` (`[14.4%, 18.4%]`, `1,318` team-games).
+       - `within ±2,000`: Held `63.5%` (`[51.1%, 74.3%]`, `63` team-games, `1,237` rows) vs Not Held `49.9%` (`[46.8%, 53.0%]`, `998` team-games).
+       - `ahead > 2,000`: Held `90.4%` (`[84.3%, 94.3%]`, `136` team-games, `3,864` rows) vs Not Held `83.6%` (`[81.5%, 85.5%]`, `1,302` team-games).
+       - **Too few games to conclude anything:** `0-20 min` (`0` games) and `20-30 min` when `behind > 2,000` (`1` game) or `within ±2,000` (`5` games).
+     - **Dragon Soul (`20-30 min` & `30+ min`):**
+       - `20-30 min` `behind > 2,000`: Held `66.7%` (`[50.3%, 79.8%]`, `36` team-games, `938` rows) vs Not Held `23.5%` (`[21.7%, 25.4%]`, `2,049` team-games).
+       - `30+ min` `behind > 2,000`: Held `54.4%` (`[45.7%, 62.9%]`, `125` team-games, `8,877` rows) vs Not Held `15.0%` (`[13.1%, 17.0%]`, `1,264` team-games).
+       - `30+ min` `within ±2,000`: Held `81.5%` (`[76.1%, 85.9%]`, `238` team-games) vs Not Held `45.9%` (`[42.7%, 49.2%]`, `893` team-games).
+       - **Too few games to conclude anything:** `0-20 min` (`0` Soul games — 4th dragon cannot spawn before 20 min).
+     - **Baron Buff (`20-30 min` & `30+ min`):**
+       - `20-30 min` `behind > 2,000`: Held `34.3%` (`[25.8%, 43.9%]`, `102` team-games, `2,505` rows) vs Not Held `23.5%` (`[21.7%, 25.4%]`, `2,050` team-games).
+       - `30+ min` `behind > 2,000`: Held `38.0%` (`[30.9%, 45.5%]`, `166` team-games, `4,916` rows) vs Not Held `15.9%` (`[14.0%, 18.0%]`, `1,306` team-games).
+       - **Too few games to conclude anything:** `0-10 min` (`1` timestamp-artifact game) and `10-20 min` (`1` game) — Baron spawns at `20:00` (`1200 s`) or `25:00` (`1500 s`).
+  3. **Step J.2 Monotonic Constraints Comparison & Decision:**
+     - Compared `unconstrained` (`0` monotone features, log loss `0.525304`), `step_j2_constrained` (`24` monotone features, log loss `0.521204`), and `step_h_prev` (`30` monotone features, log loss `0.521044`).
+     - Monotonic constraints improve log loss by `-0.0041` to `-0.0043` (well better than the `+0.002` tolerance), improve per-bucket calibration, eliminate the wrong negative sign on `elder_active` (`-0.02 pts` → `+0.27 pts`), and increase the behind-in-gold what-if drop (`elder_active`: `0.00` → `+0.23 pts`; `baron_active`: `+0.05` → `+0.32 pts`; `soul`: `+10.26 pts`).
+     - Kept the 30-feature monotonic production model (`log_loss = 0.521044`) and regenerated the 5 WP plots, window values (`15 s`, `60 s`, `until-objective`), heatmaps, and discovery report (`artifacts/discovery/discovery_report.md`) so all downstream artifacts match the honest Step H / Step J OOF predictions.
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `78 passed`.
+- **Unverified / notes:** None.

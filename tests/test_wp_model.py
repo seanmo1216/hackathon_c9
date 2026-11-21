@@ -149,3 +149,13 @@ def test_speed_benchmark_artifact():
     assert set(b) == {"lightgbm_cpu", "lightgbm_gpu", "xgboost_cuda"}
     assert b["lightgbm_cpu"]["status"] == "ok"
     assert b["xgboost_cuda"]["status"] == "ok"
+
+
+def test_objective_check_artifact():
+    md = OUT / "objective_check.md"
+    js = OUT / "objective_check.json"
+    assert md.exists() and md.stat().st_size > 0
+    assert js.exists()
+    data = json.loads(js.read_text(encoding="utf-8"))
+    assert "unconstrained" in data and "step_j2_constrained" in data and "reality" in data
+    assert data["step_h_prev"]["metrics"]["log_loss"] < data["unconstrained"]["metrics"]["log_loss"]

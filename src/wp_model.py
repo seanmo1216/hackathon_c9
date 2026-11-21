@@ -246,13 +246,15 @@ class BucketCalibrator:
         return out
 
 
-def _fit_fold(train: pd.DataFrame, features: list[str], params: dict, rng: np.random.RandomState):
+def _fit_fold(train: pd.DataFrame, features: list[str], params: dict, rng: np.random.RandomState,
+              mono_map: dict[str, int] | None = None):
     """Inner 3-fold GroupKFold OOF on train series -> isotonic fitted on out-of-sample raw preds.
 
     Early stopping uses the inner validation fold; the final model is refit on all train
     series with the mean best iteration. Nothing from the outer test series is used.
     """
-    mono = [ALL_MONOTONE_CONSTRAINTS[c] for c in features]
+    cmap = mono_map if mono_map is not None else ALL_MONOTONE_CONSTRAINTS
+    mono = [int(cmap.get(c, 0)) for c in features]
     train = train.reset_index(drop=True)
     oof_raw = np.full(len(train), np.nan)
     inner_fold_id = np.full(len(train), -1, dtype=int)
@@ -290,9 +292,11 @@ def _baseline(train, test, cols):
 
 
 def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = None,
-                   features: list[str] | None = None):
+                   features: list[str] | None = None, mono_map: dict[str, int] | None = None,
+                   include_baselines: bool = True):
     params = {**LGB_PARAMS, **(params or {})}
     features = list(features if features is not None else WP_FEATURE_COLS)
+    cmap = mono_map if mono_map is not None else ALL_MONOTONE_CONSTRAINTS
     df = df.reset_index(drop=True)
     oof = pd.DataFrame({
         "game_id": df["game_id"], "series_id": df["series_id"],
@@ -302,21 +306,22 @@ def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = No
     })
     rng = np.random.RandomState(SEED)
     bundle = {"models": [], "calibrators": [], "features": features,
-              "monotone_constraints": {c: ALL_MONOTONE_CONSTRAINTS[c] for c in features},
+              "monotone_constraints": {c: int(cmap.get(c, 0)) for c in features},
               "seed": SEED, "folds": []}
     gkf = GroupKFold(n_splits=n_splits)
     for k, (tr, te) in enumerate(gkf.split(df, df["blue_won"], groups=df["series_id"])):
         train, test = df.iloc[tr], df.iloc[te]
         assert not set(train["series_id"]) & set(test["series_id"])
         assert not set(train["game_id"]) & set(test["game_id"])
-        model, cal = _fit_fold(train, features, params, rng)
+        model, cal = _fit_fold(train, features, params, rng, mono_map=cmap)
         raw = model.predict_proba(test[features])[:, 1]
         t_te = test["t_seconds"].to_numpy(dtype=float)
         oof.loc[te, "wp_raw"] = raw
         oof.loc[te, "wp_pred_global"] = cal.predict_global(raw)
         oof.loc[te, "wp_pred"] = cal.predict(raw, t_te)
-        oof.loc[te, "wp_logistic_gold"] = _baseline(train, test, ["gold_diff"])
-        oof.loc[te, "wp_logistic_gold_time"] = _baseline(train, test, ["gold_diff", "game_time"])
+        if include_baselines:
+            oof.loc[te, "wp_logistic_gold"] = _baseline(train, test, ["gold_diff"])
+            oof.loc[te, "wp_logistic_gold_time"] = _baseline(train, test, ["gold_diff", "game_time"])
         oof.loc[te, "fold"] = k
         bundle["models"].append(model)
         bundle["calibrators"].append(cal)
