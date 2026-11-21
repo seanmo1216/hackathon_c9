@@ -14,3 +14,9 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Derived data and model outputs (contain licensed data)
+artifacts/
+*.parquet
+*.duckdb
+*.sqlite
