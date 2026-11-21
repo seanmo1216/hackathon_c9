@@ -91,8 +91,24 @@ DISCOVERY_FEATURE_COLS: list[str] = [
 ]
 
 
+def ensure_baron_pit_counts(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure `enemies_near_baron_3000` and `allies_near_baron_3000` exist on `df`."""
+    if "enemies_near_baron_3000" in df.columns and "allies_near_baron_3000" in df.columns:
+        return df
+    df = df.copy()
+    is_blue = (df["side"] == "blue").to_numpy()
+    in_b3000 = df["alive"].to_numpy(dtype=bool) & (df["dist_baron_pit"].to_numpy(dtype=float) <= 3000.0)
+    g_keys = [df["game_id"], df["t_start"]]
+    blue_b3000 = pd.Series(is_blue & in_b3000, index=df.index).groupby(g_keys, sort=False).transform("sum").to_numpy(dtype=float)
+    red_b3000 = pd.Series((~is_blue) & in_b3000, index=df.index).groupby(g_keys, sort=False).transform("sum").to_numpy(dtype=float)
+    df["allies_near_baron_3000"] = np.where(is_blue, blue_b3000, red_b3000)
+    df["enemies_near_baron_3000"] = np.where(is_blue, red_b3000, blue_b3000)
+    return df
+
+
 def prepare_eligible_windows(wf_df: pd.DataFrame) -> pd.DataFrame:
     """Filter to alive, known-position windows with valid 30 s forward WP change."""
+    wf_df = ensure_baron_pit_counts(wf_df)
     mask = (
         wf_df["alive"].astype(bool)
         & (~wf_df["position_unknown"].astype(bool))
@@ -299,14 +315,14 @@ CANDIDATE_PATTERN_SPECS: list[dict[str, Any]] = [
     },
     {
         "pattern_id": "P05_sidelane_overextension_outnumbered",
-        "name": "Mid/late-game sidelane push past river while locally outnumbered by enemies",
-        "rule_description": "game_time >= 840 & map_zone in {top_lane, bot_lane} & depth_from_own_base > 0.52 & local_numbers_diff <= -1 & dist_nearest_enemy < 2400",
-        "key_shap_drivers": "depth_from_own_base, enemies_within_2500, local_numbers_diff, game_time",
-        "mask_fn": lambda df: (df["game_time"] >= 840.0)
-        & (df["map_zone"].isin(["top_lane", "bot_lane"]))
-        & (df["depth_from_own_base"] > 0.52)
-        & (df["local_numbers_diff"] <= -1.0)
-        & (df["dist_nearest_enemy"] < 2400.0),
+        "name": "Split > 5,000u from team past river while Baron is alive/spawning in 60s and >= 4 enemies are within 3,000u of Baron pit",
+        "rule_description": "dist_to_team_centroid > 5000 & depth_from_own_base > 0.50 & game_time >= 1140 & next_baron_timer <= 60 & enemies_near_baron_3000 >= 4",
+        "key_shap_drivers": "dist_to_team_centroid, depth_from_own_base, next_baron_timer, enemies_near_baron_3000",
+        "mask_fn": lambda df: (df["dist_to_team_centroid"] > 5000.0)
+        & (df["depth_from_own_base"] > 0.50)
+        & (df["game_time"] >= 1140.0)
+        & (df["next_baron_timer"] <= 60.0)
+        & (df["enemies_near_baron_3000"] >= 4.0),
     },
     {
         "pattern_id": "P06_engage_with_team_ult_deficit_outnumbered",

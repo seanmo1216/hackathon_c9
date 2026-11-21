@@ -704,3 +704,148 @@ Running log of tasks from `docs/PLAN.md` in execution order.
      | 15 | `chemtech_drake_diff` | `objectives` | `0.0238` | `0.0146` | `0.0245` | `0.0277` | `0.0285` |
   - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_model.py -q` → `14 passed`.
 - **Unverified / notes:** None.
+
+---
+
+## Step L — Replay UI Improvements (`app/replay.py`, Canvas Component & On-Screen Macro Ideas)
+- **Status:** pass
+- **Files changed:** `app/replay.py`, `tests/test_replay.py`, `docs/progress.md`, `docs/workflow-log.md`
+- **Acceptance check & output:**
+  1. **Win probability chart (`#wp-timeline-canvas`, `540x150`):**
+     - Enlarged from `86 px` to `150 px` with `22 px` bottom padding so ticks and labels are never clipped; `components.html` height increased to `1,120 px`.
+     - Shows both teams clearly: Blue WP line (`#388bfd`) and Red WP line (`#f85149`, `1 - wp_blue`), with Blue lead shaded above `50%`, Red lead shaded below `50%`, a dashed `50%` reference line, explicit legend (`#wp-legend`), live dual-team readout (`Blue XX.X% | Red YY.Y%`), synced playhead, and click-to-scrub.
+  2. **Team gold difference (`#team-gold-diff-val` & `#gold-timeline-canvas`, `540x145`):**
+     - Added live **Team Gold Difference** card on the side panel (`#team-gold-diff-card`) showing `Blue +X,XXX g` / `Red +X,XXX g` coloured by the leading team (`#6bb8ff` / `#ff7b7b`) plus total team gold (`Blue XX.Xk | Red YY.Yk`), updated in-place during 60 fps playback.
+     - Added full-game `#gold-timeline-canvas` (`540x145`) with Blue lead shaded above `0 g`, Red lead shaded below `0 g`, dashed `0 g` reference line, legend, synced playhead, and click-to-scrub (`window.__scrubGoldChartAtFraction`).
+  3. **Objective markers & live countdown timers (`Dragon`, `Baron`, `Void Grubs`, `Rift Herald`, `Atakhan`) on Summoner's Rift map:**
+     - Preserved the Summoner's Rift background map (`_load_map_image_data_uri()`) and replaced plain pit circles with 5 distinct original geometric shapes: Diamond (`Dragon`), 5-point Crown (`Baron`), Hexagon (`Void Grubs`), Shield (`Rift Herald`), and 8-point Star (`Atakhan`).
+     - Each marker displays its live state: highlighted with halo + `"ALIVE"` (or `"ALIVE (k/3)"` for Grubs) when up, muted with live respawn countdown `"mm:ss"` (or `"CLEARED"`) when dead, or dashed with first-spawn countdown `"mm:ss"` before first spawn.
+     - Verified timers against **3 real games** in series `2754338` (`a314f0ab-93ec-4567-9eaf-db1fca0067f3`, `56103869-abdd-43b0-828d-6cbb31f1e86e`, `ab7eabbf-18e8-464e-bb5d-00048004aee1`) via `test_objective_marker_timers_reach_zero_across_3_real_games`:
+       - Game 1 (`a314f0ab`): Dragon 1 spawns at `293s` (`283s -> 00:10`, `292s -> 00:01`, `293s -> 0.0s ALIVE`), killed at `518s`, Dragon 2 spawns at `812s` (`807s -> 00:05`, `811s -> 00:01`, `812s -> 0.0s ALIVE`); Grubs wave 1 at `353s`, wave 2 at `622s`; Herald at `956s`; Atakhan at `1189s`; Baron at `1480s`.
+       - Game 2 (`56103869`): Dragon 1 at `293s`, Dragon 2 at `696s`; Grubs at `353s` & `621s`; Herald at `957s`; Atakhan at `1189s`; Baron at `1480s`.
+       - Game 3 (`ab7eabbf`): Dragon 1 at `293s`, Dragon 2 at `703s`; Grubs at `353s` & `621s`; Herald at `957s`; Atakhan at `1189s`; Baron 1 at `1480s` (killed `1600s`), Baron 2 at `1940s`.
+  4. **On-screen Detected Macro Ideas callouts (`#macro-callout-banner` + on-map highlight ring & tag):**
+     - Displays the plain-English coaching name (e.g. `"Pushing Past Tower Line vs Enemy Baron Buff"`), player/role/champion, window time, rule condition, and 60s WP association both in `#macro-callout-banner` and as a gold highlight ring + floating tag on `#minimap-canvas`.
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_replay.py -q` → `16 passed in 23.80s`.
+- **Unverified / notes:** None.
+
+---
+
+## Step M.1 (Task 4.3 Draft) — Behaviour Rules Specification (`docs/behaviours.md`)
+- **Status:** pass
+- **Files changed:** `docs/behaviours.md`, `src/window_features.py`, `src/discovery.py`, `docs/progress.md`, `docs/workflow-log.md`
+- **Acceptance check & output:**
+  - Wrote `docs/behaviours.md` marked `"DRAFT — awaiting domain-lead review"` specifying all 12 rules using only verified causal window features (`positions`, `timing`, `objectives`, `HP`, `cooldowns`; zero vision or summoner spell features), coach plain-English names, and threshold values.
+  - Refined `P05_sidelane_overextension_outnumbered` to: `dist_to_team_centroid > 5000 & depth_from_own_base > 0.50 & game_time >= 1140 & next_baron_timer <= 60 & enemies_near_baron_3000 >= 4`:
+    - `n = 1,458` windows across `724` games (`263` players)
+    - Sharp-drop rate = `34.8%` (`2.02x` lift vs `17.3%` baseline)
+    - Mean 15 s value = `-2.18` WP pts (`[-2.59, -1.78]`)
+    - Mean 60 s value = **`-3.51` WP pts** (`[-4.19, -2.84]`)
+    - Mean until-objective value = **`-3.43` WP pts** (`[-4.05, -2.80]`)
+- **Unverified / notes:** Draft awaiting domain-lead review.
+
+---
+
+## Step M.2 (Task 4.4) — Rule Detectors for Top 6 Behaviours (`src/detectors.py` → `artifacts/actions.parquet`)
+- **Status:** pass
+- **Files changed:** `src/detectors.py`, `tests/test_detectors.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/actions.parquet`, `artifacts/detectors_summary.json` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m src.detectors`
+  - **Total detected actions:** `66,112` instances across `1,735` games and `282` players.
+  - **Instance counts & mean values per behaviour (`artifacts/actions.parquet`):**
+    | Short Code | Action Type (`action_type`) | Coach Name | `n` Instances | Games | Players | Mean 15 s (WP pts) | Mean 60 s (WP pts) | Mean Until-Obj (WP pts) |
+    |---|---|---|---:|---:|---:|---:|---:|---:|
+    | `B01` | `P05_sidelane_overextension_outnumbered` | Split Past River While Enemy 4-Man Pressures Baron | `1,458` | `724` | `263` | `-2.18` | **`-3.51`** | `-3.43` |
+    | `B02` | `P10_forward_posture_against_enemy_baron` | Stepping Past Own Tower Line vs Enemy Baron Buff | `16,156` | `1,430` | `278` | `-0.33` | **`-1.71`** | `-1.86` |
+    | `B03` | `P04_high_unspent_gold_before_objective` | No Recall: Sitting on 2,000+ Gold Before Objective | `4,131` | `1,196` | `206` | `-0.15` | **`-0.80`** | `-0.34` |
+    | `B04` | `P11_long_since_reset_isolated_with_gold` | Overstaying 2.5+ Min Without Reset While Outnumbered | `12,174` | `1,683` | `245` | `-0.53` | **`-0.77`** | `-0.62` |
+    | `B05` | `P07_contesting_while_team_numbers_down` | Posturing Past River While Team Is Down Numbers (4v5/3v5) | `27,689` | `1,732` | `281` | `-1.15` | **`-0.65`** | `-0.70` |
+    | `B06` | `P08_high_team_spread_near_baron_late` | Wide Team Split (> 3,800u) Within 30 s of Baron | `4,504` | `1,148` | `262` | `-0.32` | **`-0.59`** | `-0.53` |
+  - **Top 10 players by total detected instances:**
+    - `BeryL` (`sup`, `803` instances across `122` games, mean 60s `-1.15` pts), `Aiming` (`bot`, `800` across `113` games, `-0.71` pts), `Rich` (`top`, `785` across `125` games, `-0.57` pts), `Siwoo` (`top`, `759` across `125` games, `-1.48` pts), `Lucid` (`jg`, `750` across `125` games, `-0.64` pts), `Ruler` (`bot`, `728` across `119` games, `-0.73` pts), `Andil` (`sup`, `723` across `104` games, `-1.36` pts), `Delight` (`sup`, `720` across `109` games, `-0.41` pts), `Viper` (`bot`, `719` across `109` games, `-0.70` pts), `Chovy` (`mid`, `704` across `119` games, `-0.78` pts).
+  - **5 Spot-check replay links across distinct games:**
+    1. `P05` (`Canna` TOP Jayce at `t=2475s`, `60s: -55.0 pts`): `?game_id=4a6fa017-d744-456d-92be-f1aa4541c92c&t=2475&series_id=2765808`
+    2. `P10` (`ScaryJerry` BOT Ezreal at `t=2130s`, `60s: -71.1 pts`): `?game_id=fcd4de56-994e-4198-9e0f-5aba16f5dc9f&t=2130&series_id=2783612`
+    3. `P04` (`Viper` BOT Lucian at `t=1605s`, `60s: -63.8 pts`): `?game_id=6b29872a-b69e-478f-944e-d14087a2c057&t=1605&series_id=2782466`
+    4. `P11` (`Paduck` BOT Lucian at `t=1950s`, `60s: -64.7 pts`): `?game_id=9f4f0669-740c-4bdb-b64e-235c07b4c033&t=1950&series_id=2877321`
+    5. `P07` (`Diable` BOT Kai'Sa at `t=1875s`, `60s: -58.9 pts`): `?game_id=fd9b92ff-dbd4-4dc5-9f78-7afb16d42ae1&t=1875&series_id=2782451`
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_detectors.py -q` → `1 passed in 1.15s`.
+- **Unverified / notes:** None.
+
+---
+
+## Step M.3 & M.4 (Tasks 4.7 & 4.8) — Habit Statistics with PyMC Shrinkage, BH FDR & Split Replication (`src/habits.py` → `artifacts/habits.json`)
+- **Status:** pass
+- **Files changed:** `src/habits.py`, `tests/test_habits.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/{habits.json,habits_table.csv,habits_replication.json}` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m src.habits`
+  1. **Task 4.7 Habit Statistics (`artifacts/habits.json`):**
+     - Total `(player, behaviour)` cells with `n >= 1`: `1,535` across `282` players and `6` behaviours.
+     - Tested cells with `n >= 15` (hard floor `MIN_TEST_N = 15`): `688` cells (`0` players with `n < 15` tested or flagged).
+     - Flagged habits (`n >= 25`, `freq_ratio_vs_role >= 1.10`, `mean_value_60s_pts < -0.35`, `shrunk_mean_60s_pts < -0.35`, BH FDR controlled): **`173` flagged habits** (`min n = 26`, well above `15`).
+     - **Top 10 Flagged Player Habits (by expected 60 s WP cost `= -shrunk_mean_60s * n`):**
+       | Rank | Player | Team | Role | Behaviour (`action_type`) | `n` | Freq vs Role Avg | Mean 15 s (WP pts) | Mean 60 s (WP pts) | PyMC Shrunk 60 s (WP pts) | Mean Until-Obj (WP pts) | BH `q`-value |
+       |---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+       | 1 | `Siwoo` | Dplus KIA | `top` | `P10_forward_posture_against_enemy_baron` | 175 | `1.30x` | `-0.95` | `-3.76` | **`-3.55`** | `-3.73` | `0.00007` |
+       | 2 | `Morgan` | Team Liquid | `top` | `P10_forward_posture_against_enemy_baron` | 224 | `2.00x` | `-0.59` | `-2.50` | **`-2.41`** | `-2.65` | `0.00409` |
+       | 3 | `Polt` | BRION | `top` | `P10_forward_posture_against_enemy_baron` | 243 | `1.98x` | `-0.27` | `-2.19` | **`-2.13`** | `-2.48` | `0.00797` |
+       | 4 | `BeryL` | Dplus KIA | `sup` | `P10_forward_posture_against_enemy_baron` | 192 | `1.40x` | `-1.04` | `-2.64` | **`-2.52`** | `-3.32` | `0.00319` |
+       | 5 | `Execute` | BNK FEARX | `sup` | `P07_contesting_while_team_numbers_down` | 279 | `1.19x` | `-2.87` | `-2.51` | **`-1.71`** | `-2.54` | `0.00075` |
+       | 6 | `Hambak` | BRION | `jg` | `P10_forward_posture_against_enemy_baron` | 250 | `1.93x` | `-0.20` | `-1.92` | **`-1.89`** | `-2.21` | `0.02581` |
+       | 7 | `Kingen` | Nongshim RedForce | `top` | `P10_forward_posture_against_enemy_baron` | 205 | `1.59x` | `-0.43` | `-2.37` | **`-2.26`** | `-2.65` | `0.00797` |
+       | 8 | `Casting` | KT Rolster | `top` | `P10_forward_posture_against_enemy_baron` | 133 | `1.68x` | `-1.03` | `-3.68` | **`-3.39`** | `-3.49` | `0.00059` |
+       | 9 | `Pollu` | BRION | `sup` | `P10_forward_posture_against_enemy_baron` | 210 | `1.84x` | `-0.04` | `-2.15` | **`-2.08`** | `-2.65` | `0.02116` |
+       | 10 | `Blaber` | Cloud9 Kia | `jg` | `P10_forward_posture_against_enemy_baron` | 183 | `1.23x` | `-0.37` | `-2.35` | **`-2.23`** | `-2.54` | `0.00865` |
+  2. **Task 4.8 Split Replication (`artifacts/habits_replication.json`):**
+     - **Odd vs Even `series_id` split (`384` vs `360` series):**
+       - Behaviour-level 60 s negative value replication: **`100.0%` (`6 / 6` behaviours negative in both splits)**
+       - Player-level flagged habits present (`n >= 5`) in both splits (`170` habits): **Frequency > role avg replicates in `80.0%` (`136 / 170`)**, **negative 60 s value sign replicates in `67.7%` (`115 / 170`)**.
+     - **First Half vs Second Half of season (`372` vs `372` series):**
+       - Behaviour-level 60 s negative value replication: **`100.0%` (`6 / 6` behaviours negative in both halves)**
+       - Player-level flagged habits present (`n >= 5`) in both halves (`126` habits): **Frequency > role avg replicates in `77.8%` (`98 / 126`)**, **negative 60 s value sign replicates in `68.3%` (`86 / 126`)**.
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_habits.py -q` → `1 passed in 1.24s`.
+- **Unverified / notes:** None.
+
+---
+
+## Step M.5 & M.6 (Task 4.9 & Domain-Lead Checklist) — Rediscovery Test (`src/rediscovery.py`) & `docs/review_for_domain_lead.md`
+- **Status:** pass
+- **Files changed:** `src/rediscovery.py`, `tests/test_rediscovery.py`, `docs/review_for_domain_lead.md`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/discovery/{rediscovery.json,rediscovery_report.md}` (git-ignored)
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m src.rediscovery`
+  - **Rediscovery summary across the 6 hidden detector behaviours:**
+    - Behaviours rediscovered (`window_recall >= 65%` & `defining_feature_recall >= 60%`): **`6 / 6` (`100.0%`)**
+    - Mean window-level recall: **`93.7%`**
+    - Mean defining-feature recall: **`86.7%`**
+    | Short Code | Hidden Behaviour (`action_type`) | True `n` | Rediscovered `n` | Window Recall | Defining-Feature Recall | Status |
+    |---|---|---:|---:|---:|---:|---|
+    | `B01` | `P05_sidelane_overextension_outnumbered` | 1,458 | 1,437 | **`98.6%`** | **`80.0%`** | PASS |
+    | `B02` | `P10_forward_posture_against_enemy_baron` | 16,156 | 16,066 | **`99.4%`** | **`100.0%`** | PASS |
+    | `B03` | `P04_high_unspent_gold_before_objective` | 4,131 | 4,020 | **`97.3%`** | **`75.0%`** | PASS |
+    | `B04` | `P11_long_since_reset_isolated_with_gold` | 12,174 | 10,018 | **`82.3%`** | **`100.0%`** | PASS |
+    | `B05` | `P07_contesting_while_team_numbers_down` | 27,689 | 27,572 | **`99.6%`** | **`66.7%`** | PASS |
+    | `B06` | `P08_high_team_spread_near_baron_late` | 4,504 | 3,832 | **`85.1%`** | **`100.0%`** | PASS |
+  - Wrote `docs/review_for_domain_lead.md` containing the one-page checklist of the drafted rules and the top 10 flagged habits (including Cloud9 Kia's `Blaber` at #10) with replay links.
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_rediscovery.py -q` → `1 passed in 1.15s`.
+- **Unverified / notes:** None.
+
+---
+
+## Step N (Task 4.10 Tooling) — Multi-Person Labelling & Rule Review Page (`app/labelling.py`, `src/label_agreement.py`, `README.md`)
+- **Status:** pass
+- **Files changed:** `app/labelling.py`, `app/replay.py`, `src/label_agreement.py`, `tests/test_labelling.py`, `README.md`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/review/{window_pool_300.parquet,window_pool_300.json}` (git-ignored)
+- **Acceptance check & output:**
+  1. **Start screen & Network/Tailscale URL banner (`app/labelling.py`, `app/replay.py`, `README.md`):**
+     - Displays the detected **Streamlit Network URL** (`http://<lan_ip>:8501`), **Tailscale URL** (`http://<tailscale_100.x.y.z>:8501`), and **Local URL** (`http://localhost:8501`) at startup; documented private Tailscale access in `README.md` (no public hosting).
+     - Labeller enters their **Name** and selects their **League of Legends Rank** (`Challenger`..`Iron` / `Unranked / Coach`), stored with every saved label row.
+  2. **Stratified 300-window pool & first-come queue assignment (`src/label_agreement.py`):**
+     - Built `artifacts/review/window_pool_300.parquet` (`300` windows across `5` roles and `>= 10` teams: `100` `flagged_pattern`, `100` `big_wp_swing`, `100` `random`; `hidden_source` hidden from the labeller UI).
+     - `60` windows (`20` per stratum) are marked `is_overlap = True` and shown to every labeller; the remaining `240` windows are assigned in disjoint `60`-window batches on first come (`queue_<name>.json`), shuffled uniquely per labeller.
+  3. **One clip at a time + Rule Review + Per-Labeller CSV Persistence:**
+     - Embeds `build_replay_component_html` auto-playing and looping `[t_start, t_end]` at `1x` with `highlight_player_id` highlighted on `#minimap-canvas` (`[★ FOCAL: <player>]`).
+     - Buttons `1 — Mistake`, `2 — Fine`, `3 — Good play`, `S — Skip` + keyboard shortcuts `1`/`2`/`3`/`S` + optional note; saves after every click to `artifacts/review/labels_<name>.csv` and resumes automatically.
+     - Rule Review tab lists all 12 rules in `docs/behaviours.md` with `n`, `60 s` value, and 3 example clips, with `Real` / `Not real` / `Change it` buttons + note saving to `artifacts/review/rule_review_<name>.csv`.
+  4. **Inter-rater agreement (`src/label_agreement.py`) & Concurrent Two-Labeller Verification (`tests/test_labelling.py`):**
+     - Tested two simultaneous fake labellers (`FakeChallenger1` and `FakeDiamond2`) in two concurrent sessions (`test_two_fake_labellers_concurrent_sessions_and_agreement`): verified `60` shared overlap windows, `0` collision across their `60` unique windows, separate `labels_*.csv` and `rule_review_*.csv` files with zero lost or mixed-up labels, resume-from-disk at `"2 done / 120 in your queue"`, and `compute_label_agreement` reporting percentage agreement (`90.0%`) and Fleiss' kappa (`0.7826`) overall and by rank.
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_labelling.py -q` → `2 passed in 22.86s`.
+- **Unverified / notes:** Real human labels (`Task 4.10` final run) await teammates clicking through their queues over Tailscale.

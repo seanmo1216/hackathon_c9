@@ -18,6 +18,7 @@ from app.replay import (  # noqa: E402
     build_kill_log,
     build_replay_component_html,
     build_replay_payload,
+    compute_objective_marker_states,
     filter_games,
     interpolate_frame,
     interpolate_player_at,
@@ -308,8 +309,13 @@ def test_canvas_component_html_and_payload(tables):
 
     html = build_replay_component_html(payload)
     assert '<canvas id="minimap-canvas"' in html
-    assert '<canvas id="wp-timeline-canvas"' in html
+    assert "data:image/png;base64," in html
+    assert '<canvas id="wp-timeline-canvas" width="540" height="150"' in html
+    assert '<canvas id="gold-timeline-canvas" width="540" height="145"' in html
+    assert 'id="team-gold-diff-val"' in html
+    assert 'id="macro-callout-banner"' in html
     assert "Blue win probability (model estimate)" in html
+    assert "Team gold difference (Blue minus Red)" in html
     assert "WP change in this window" in html
     assert "requestAnimationFrame(tick)" in html
     assert 'id="play-pause-btn"' in html
@@ -317,6 +323,59 @@ def test_canvas_component_html_and_payload(tables):
     for spd in (1, 2, 4, 8):
         assert f'data-speed="{spd}"' in html
     assert "Movement between samples is interpolated." in html
+    assert "gold_diff" in payload["timelines"]
+    assert len(payload["timelines"]["gold_diff"]) > 500
+    assert "pattern_labels" in payload and len(payload["pattern_labels"]) >= 12
+
+
+def test_objective_marker_timers_reach_zero_across_3_real_games():
+    """Step L.3: Verify Dragon, Baron, Void Grubs, Rift Herald, and Atakhan timers against 3 real games
+    (timer counts down before spawn and reaches 00:00 / ALIVE when the objective actually spawns).
+    """
+    real_games = [
+        ("2754338", "a314f0ab-93ec-4567-9eaf-db1fca0067f3"),
+        ("2754338", "56103869-abdd-43b0-828d-6cbb31f1e86e"),
+        ("2754338", "ab7eabbf-18e8-464e-bb5d-00048004aee1"),
+    ]
+    games_meta = {g["game_id"]: g for g in list_games()}
+    for sid, gid in real_games:
+        tb = load_game_tables(sid, gid)
+        payload = build_replay_payload(tb["states"], tb["events"], tb["objectives"], games_meta[gid], initial_t=60.0)
+        obj_ev = payload["objectives"]
+
+        # Check every neutral objective family present in this game
+        for key, fams in [
+            ("dragon", ("dragon", "elder_dragon")),
+            ("baron", ("baron",)),
+            ("grub", ("grub",)),
+            ("herald", ("herald",)),
+            ("atakhan", ("atakhan",)),
+        ]:
+            spawns = sorted({float(e["t"]) for e in obj_ev if e["family"] in fams and e["action"] == "spawn"})
+            assert len(spawns) >= 1, (gid, key)
+            first_t = spawns[0]
+            # 10s and 1s before first spawn -> not_spawned, countdown_s == 10.0 and 1.0
+            s_minus10 = compute_objective_marker_states(obj_ev, first_t - 10.0)[key]
+            s_minus1 = compute_objective_marker_states(obj_ev, first_t - 1.0)[key]
+            s_at0 = compute_objective_marker_states(obj_ev, first_t)[key]
+            assert s_minus10["state"] == "not_spawned" and abs(s_minus10["countdown_s"] - 10.0) < 1e-6
+            assert s_minus10["timer_text"] == "00:10"
+            assert s_minus1["state"] == "not_spawned" and abs(s_minus1["countdown_s"] - 1.0) < 1e-6
+            assert s_minus1["timer_text"] == "00:01"
+            assert s_at0["state"] == "alive" and s_at0["countdown_s"] == 0.0
+            assert s_at0["timer_text"].startswith("ALIVE")
+
+            # If there is a subsequent respawn after a kill, verify dead -> countdown -> 0 -> alive at respawn
+            if len(spawns) >= 2:
+                second_t = spawns[1]
+                r_minus5 = compute_objective_marker_states(obj_ev, second_t - 5.0)[key]
+                r_minus1 = compute_objective_marker_states(obj_ev, second_t - 1.0)[key]
+                r_at0 = compute_objective_marker_states(obj_ev, second_t)[key]
+                assert r_minus5["state"] == "dead" and abs(r_minus5["countdown_s"] - 5.0) < 1e-6
+                assert r_minus5["timer_text"] == "00:05"
+                assert r_minus1["state"] == "dead" and abs(r_minus1["countdown_s"] - 1.0) < 1e-6
+                assert r_minus1["timer_text"] == "00:01"
+                assert r_at0["state"] == "alive" and r_at0["countdown_s"] == 0.0
 
 
 def test_headless_edge_browser_playback_and_wp_timeline(tables):
@@ -362,13 +421,30 @@ window.addEventListener("load", function() {
   const clickedAnn = window.__clickAnnotationMark(0);
   const tAfterAnnClick = Number(S.currentT);
   const annInfoText = document.getElementById("wp-annotation-info").textContent;
+  const macroBannerTitle = document.getElementById("macro-callout-title").textContent;
+  const macroBannerBody = document.getElementById("macro-callout-body").textContent;
+  const goldDiffTextAtAnn = document.getElementById("team-gold-diff-val").textContent;
+  const tAfterGoldScrub = Number(window.__scrubGoldChartAtFraction(0.5).toFixed(1));
+  const obj283 = window.__getObjectiveMarkerStates(283.0);
+  const obj293 = window.__getObjectiveMarkerStates(293.0);
+  const obj807 = window.__getObjectiveMarkerStates(807.0);
+  const obj812 = window.__getObjectiveMarkerStates(812.0);
 
   const res = {
     wp_series_len: D.timelines.wp_blue.length,
+    gold_series_len: D.timelines.gold_diff.length,
     annotations_len: D.annotations.length,
     first_ann: clickedAnn,
     t_after_ann_click: tAfterAnnClick,
     ann_info_text: annInfoText,
+    macro_banner_title: macroBannerTitle,
+    macro_banner_body: macroBannerBody,
+    gold_diff_text_at_ann: goldDiffTextAtAnn,
+    t_after_gold_scrub: tAfterGoldScrub,
+    dragon_283: obj283.dragon,
+    dragon_293: obj293.dragon,
+    dragon_807: obj807.dragon,
+    dragon_812: obj812.dragon,
     wp_title: document.getElementById("wp-chart-title").textContent,
     wp_val_start: Number(wpStart.toFixed(4)),
     wp_val_end: Number(S.currentWpBlue.toFixed(4)),
@@ -405,9 +481,18 @@ window.addEventListener("load", function() {
     end = dom.find("</pre>", start)
     res = json.loads(dom[start + len(tag) : end])
     assert res["wp_series_len"] == 580
+    assert res["gold_series_len"] > 500
     assert res["annotations_len"] > 0
     assert res["t_after_ann_click"] == res["first_ann"][0]
     assert "WP change in this window" in res["ann_info_text"]
+    assert "Detected Macro Idea:" in res["macro_banner_title"]
+    assert "WP change in this window" in res["macro_banner_body"]
+    assert "g" in res["gold_diff_text_at_ann"]
+    assert res["t_after_gold_scrub"] > 800.0
+    assert res["dragon_283"]["state"] == "not_spawned" and res["dragon_283"]["timer_text"] == "00:10"
+    assert res["dragon_293"]["state"] == "alive" and res["dragon_293"]["countdown_s"] == 0.0
+    assert res["dragon_807"]["state"] == "dead" and res["dragon_807"]["timer_text"] == "00:05"
+    assert res["dragon_812"]["state"] == "alive" and res["dragon_812"]["countdown_s"] == 0.0
     assert res["wp_title"] == "Blue win probability (model estimate)"
     assert 0.0 < res["wp_val_start"] < 1.0
     assert 0.0 < res["wp_val_end"] < 1.0

@@ -551,6 +551,9 @@ def prepare_player_samples(raw_states: pd.DataFrame) -> list[dict[str, Any]]:
                 else:
                     x, y = rx, ry
             last_valid_pos = (x, y)
+            gold_val = int(round(float(getattr(r, "gold", 0) or 0)))
+            nw_raw = getattr(r, "net_worth", None)
+            nw_val = int(round(float(nw_raw))) if (nw_raw is not None and not pd.isna(nw_raw)) else gold_val
             samples.append({
                 "t": t_val,
                 "x": round(float(x), 1),
@@ -558,7 +561,8 @@ def prepare_player_samples(raw_states: pd.DataFrame) -> list[dict[str, Any]]:
                 "alive": alive,
                 "hp_pct": round(float(hp_pct), 4),
                 "level": int(getattr(r, "level", 1) or 1),
-                "gold": int(round(float(getattr(r, "gold", 0) or 0))),
+                "gold": gold_val,
+                "net_worth": nw_val,
             })
 
         players.append({
@@ -595,7 +599,7 @@ def interpolate_player_at(
     if not samples:
         return {
             "t": float(t), "x": 0.0, "y": 0.0, "alive": False, "hp_pct": 0.0,
-            "level": 1, "gold": 0, "position_unknown": True, "mode": "unknown",
+            "level": 1, "gold": 0, "net_worth": 0, "position_unknown": True, "mode": "unknown",
         }
     ts = [float(s["t"]) for s in samples]
     if t <= ts[0]:
@@ -604,6 +608,7 @@ def interpolate_player_at(
             "t": float(t), "x": float(s0["x"]), "y": float(s0["y"]),
             "alive": bool(s0["alive"]), "hp_pct": float(s0["hp_pct"]),
             "level": int(s0["level"]), "gold": int(s0["gold"]),
+            "net_worth": int(s0.get("net_worth", s0["gold"])),
             "position_unknown": False, "mode": "dead" if not s0["alive"] else "clamp",
         }
     if t >= ts[-1]:
@@ -612,6 +617,7 @@ def interpolate_player_at(
             "t": float(t), "x": float(s_last["x"]), "y": float(s_last["y"]),
             "alive": bool(s_last["alive"]), "hp_pct": float(s_last["hp_pct"]),
             "level": int(s_last["level"]), "gold": int(s_last["gold"]),
+            "net_worth": int(s_last.get("net_worth", s_last["gold"])),
             "position_unknown": False, "mode": "dead" if not s_last["alive"] else "clamp",
         }
 
@@ -626,6 +632,7 @@ def interpolate_player_at(
             "t": float(t), "x": float(s1["x"]), "y": float(s1["y"]),
             "alive": bool(s1["alive"]), "hp_pct": float(s1["hp_pct"]),
             "level": int(s1["level"]), "gold": int(s1["gold"]),
+            "net_worth": int(s1.get("net_worth", s1["gold"])),
             "position_unknown": False, "mode": "dead" if not s1["alive"] else "exact",
         }
 
@@ -640,6 +647,7 @@ def interpolate_player_at(
             "t": float(t), "x": x0, "y": y0,
             "alive": False, "hp_pct": 0.0,
             "level": int(s0["level"]), "gold": int(s0["gold"]),
+            "net_worth": int(s0.get("net_worth", s0["gold"])),
             "position_unknown": False, "mode": "dead",
         }
 
@@ -648,6 +656,7 @@ def interpolate_player_at(
             "t": float(t), "x": x0, "y": y0,
             "alive": bool(s0["alive"]), "hp_pct": float(s0["hp_pct"]),
             "level": int(s0["level"]), "gold": int(s0["gold"]),
+            "net_worth": int(s0.get("net_worth", s0["gold"])),
             "position_unknown": True, "mode": "unknown",
         }
 
@@ -656,6 +665,7 @@ def interpolate_player_at(
             "t": float(t), "x": x0, "y": y0,
             "alive": bool(s0["alive"]), "hp_pct": float(s0["hp_pct"]),
             "level": int(s0["level"]), "gold": int(s0["gold"]),
+            "net_worth": int(s0.get("net_worth", s0["gold"])),
             "position_unknown": False, "mode": "snap",
         }
 
@@ -671,6 +681,7 @@ def interpolate_player_at(
         "t": float(t), "x": ix, "y": iy,
         "alive": True, "hp_pct": float(min(max(ihp, 0.0), 1.0)),
         "level": int(s0["level"]), "gold": int(s0["gold"]),
+        "net_worth": int(s0.get("net_worth", s0["gold"])),
         "position_unknown": False, "mode": "interp",
     }
 
@@ -739,12 +750,278 @@ def _load_pattern_annotations_by_game(pw_path_str: str) -> dict[str, list[list[A
 
 
 def load_game_pattern_annotations(game_id: str, artifacts_dir: Path | None = None) -> list[list[Any]]:
-    """Return `[[t_start, t_end, pattern_label, player_id, value_60s], ...]` from Step F discovery output."""
+    """Return `[[t_start, t_end, pattern_label, player_id, value_60s], ...]` from discovery and detector outputs."""
     art = artifacts_dir or ARTIFACTS_DIR
+    rows: list[list[Any]] = []
+    seen: set[tuple[int, str, str]] = set()
     pw_path = art / "discovery" / "pattern_windows.parquet"
-    if not pw_path.exists():
+    if pw_path.exists():
+        for x in _load_pattern_annotations_by_game(str(pw_path.resolve())).get(str(game_id), []):
+            key = (int(x[0]), str(x[2]), str(x[3]))
+            if key not in seen:
+                seen.add(key)
+                rows.append(list(x))
+    act_path = art / "actions.parquet"
+    if act_path.exists():
+        try:
+            adf = pd.read_parquet(act_path)
+            adf = adf[adf["game_id"].astype(str) == str(game_id)]
+            for r in adf.itertuples(index=False):
+                t0 = int(getattr(r, "t_start", getattr(r, "t", 0)))
+                t1 = int(getattr(r, "t_end", t0 + 15))
+                pid_lbl = str(getattr(r, "action_type", getattr(r, "pattern_id", "ACTION")))
+                pl_id = str(getattr(r, "player_id", ""))
+                v60 = float(getattr(r, "value_60s", getattr(r, "value_60s_pts", 0.0) / 100.0))
+                key = (t0, pid_lbl, pl_id)
+                if key not in seen:
+                    seen.add(key)
+                    rows.append([t0, t1, pid_lbl, pl_id, round(v60, 4)])
+        except Exception:
+            pass
+    rows.sort(key=lambda r: (r[0], r[2], r[3]))
+    return rows
+
+
+PATTERN_PLAIN_TITLES: dict[str, dict[str, str]] = {
+    "P01_deep_isolated_in_enemy_territory": {
+        "title": "Deep Isolated in Enemy Territory",
+        "rule": "In enemy territory > 3,000u from nearest ally and < 2,500u from an enemy",
+    },
+    "P02_outnumbered_near_spawning_objective": {
+        "title": "Outnumbered Near Spawning Objective",
+        "rule": "Within 3,000u of Dragon/Baron pit with objective up/spawning in <= 45s while locally outnumbered",
+    },
+    "P03_low_hp_overstay_outnumbered": {
+        "title": "Low-HP Overstay Far From Tower",
+        "rule": "HP < 45%, > 3,000u from own standing tower, and locally outnumbered within 2,500u of enemy",
+    },
+    "P04_high_unspent_gold_before_objective": {
+        "title": "Unspent Gold (>= 2,000g) Before Objective",
+        "rule": "Carrying >= 2,000 unspent gold outside base within 60s of major objective near enemies",
+    },
+    "P05_sidelane_overextension_outnumbered": {
+        "title": "Split Far From Team While Enemy Pressures Baron",
+        "rule": "Past river in sidelane / > 5,000u from team while locally outnumbered or Baron pressured",
+    },
+    "P06_engage_with_team_ult_deficit_outnumbered": {
+        "title": "Skirmish With Team Ultimate Deficit",
+        "rule": "Within 2,000u of enemy outside base while team has >= 2 fewer ultimates ready and outnumbered",
+    },
+    "P07_contesting_while_team_numbers_down": {
+        "title": "Pushing Forward While Team Numbers Down (4v5/3v5)",
+        "rule": "Past river (depth > 0.48) within 2,500u of enemy while team has fewer players alive",
+    },
+    "P08_high_team_spread_near_baron_late": {
+        "title": "Team Split Wide (> 3,800u) With Baron Up/Spawning",
+        "rule": "Game time >= 20m, Baron up/spawning in <= 30s, team spread > 3,800u, player > 4,200u from centroid",
+    },
+    "P09_river_entry_isolated_no_ult": {
+        "title": "Isolated River Entry Without Ultimate",
+        "rule": "In river/pit without ultimate ready, > 2,400u from nearest ally and < 2,200u from enemy",
+    },
+    "P10_forward_posture_against_enemy_baron": {
+        "title": "Pushing Past Tower Line vs Enemy Baron Buff",
+        "rule": "Enemy Baron buff active, player > 2,500u past own standing tower and < 2,600u from enemy",
+    },
+    "P11_long_since_reset_isolated_with_gold": {
+        "title": "No Reset (> 150s) With Unspent Gold While Outnumbered",
+        "rule": "> 150s since last recall/death outside base with >= 1,500g unspent gold while outnumbered",
+    },
+    "P12_carry_frontlining_closest_to_enemy": {
+        "title": "Mid/Bot Carry Frontlining Ahead of Teammates",
+        "rule": "Mid/Bot carry after 15m within 1,400u of enemy while > 1,600u from nearest ally and outnumbered",
+    },
+}
+
+
+def load_pattern_labels(artifacts_dir: Path | None = None) -> dict[str, dict[str, str]]:
+    """Return mapping `pattern_id -> {title, rule, source_tag}` combining known + discovered patterns."""
+    out = {k: {"title": v["title"], "rule": v["rule"], "source_tag": "hand-written"} for k, v in PATTERN_PLAIN_TITLES.items()}
+    art = artifacts_dir or ARTIFACTS_DIR
+    cand_path = art / "discovery" / "candidate_patterns.json"
+    if cand_path.exists():
+        try:
+            items = json.loads(cand_path.read_text(encoding="utf-8"))
+            for item in items:
+                pid = str(item.get("pattern_id", ""))
+                if not pid:
+                    continue
+                existing = out.get(pid, {})
+                out[pid] = {
+                    "title": existing.get("title") or str(item.get("short_name") or item.get("description") or pid),
+                    "rule": str(item.get("rule_expr") or existing.get("rule") or ""),
+                    "source_tag": str(item.get("source_tag") or existing.get("source_tag") or "hand-written"),
+                }
+        except Exception:
+            pass
+    return out
+
+
+def build_gold_diff_timeline(players: Sequence[Mapping[str, Any]], min_t: float, max_t: float) -> list[list[float]]:
+    """Build `[[t, blue_gold - red_gold], ...]` across the game at 3 s intervals."""
+    if not players or max_t < min_t:
         return []
-    return [list(x) for x in _load_pattern_annotations_by_game(str(pw_path.resolve())).get(str(game_id), [])]
+    t_start = int(math.ceil(min_t))
+    t_end = int(math.floor(max_t))
+    grid = list(range(t_start, t_end + 1, 3))
+    if not grid or grid[-1] != t_end:
+        grid.append(t_end)
+    series: list[list[float]] = []
+    for t in grid:
+        b_gold = 0
+        r_gold = 0
+        for p in players:
+            st = interpolate_player_at(p["samples"], float(t))
+            val = int(st.get("net_worth", st.get("gold", 0)))
+            if p.get("side") == "blue":
+                b_gold += val
+            elif p.get("side") == "red":
+                r_gold += val
+        series.append([float(t), float(b_gold - r_gold)])
+    return series
+
+
+def compute_objective_marker_states(
+    obj_events: Sequence[Mapping[str, Any]],
+    t: float,
+) -> dict[str, dict[str, Any]]:
+    """Compute state ('alive', 'dead', 'not_spawned') and live countdown timer (s & mm:ss) at `t`
+    for Dragon, Baron, Void Grubs, Rift Herald, and Atakhan from the serialized objectives events.
+    """
+    t_f = float(t)
+    default_first = {
+        "dragon": 300.0,
+        "grub": 360.0,
+        "herald": 960.0,
+        "atakhan": 1200.0,
+        "baron": 1500.0,
+    }
+    respawn_cd = {
+        "dragon": 300.0,
+        "baron": 360.0,
+    }
+
+    # Find first herald and baron spawns for despawn rules
+    herald_spawns = sorted(float(e["t"]) for e in obj_events if e.get("family") == "herald" and e.get("action") == "spawn")
+    baron_spawns = sorted(float(e["t"]) for e in obj_events if e.get("family") == "baron" and e.get("action") == "spawn")
+    first_herald_t = herald_spawns[0] if herald_spawns else 895.0
+    first_baron_t = baron_spawns[0] if baron_spawns else 1500.0
+
+    out: dict[str, dict[str, Any]] = {}
+
+    # 1. Single-boss families: dragon (incl. elder_dragon), baron, herald, atakhan
+    family_map = {
+        "dragon": ("dragon", "elder_dragon"),
+        "baron": ("baron",),
+        "herald": ("herald",),
+        "atakhan": ("atakhan",),
+    }
+    for key, fams in family_map.items():
+        spawns = sorted(float(e["t"]) for e in obj_events if e.get("family") in fams and e.get("action") == "spawn")
+        kills = sorted(float(e["t"]) for e in obj_events if e.get("family") in fams and e.get("action") == "kill")
+        past_s = [s for s in spawns if s <= t_f + 1e-6]
+        fut_s = [s for s in spawns if s > t_f + 1e-6]
+        past_k = [k for k in kills if k <= t_f + 1e-6]
+
+        if not past_s:
+            target_t = fut_s[0] if fut_s else default_first[key]
+            cd_s = max(0.0, float(target_t - t_f))
+            out[key] = {
+                "state": "not_spawned",
+                "countdown_s": round(cd_s, 2),
+                "timer_text": fmt_time(round(cd_s)),
+                "next_spawn_t": float(target_t),
+            }
+            continue
+
+        last_s = past_s[-1]
+        last_k = past_k[-1] if past_k else -1.0
+        despawned = (key == "herald" and t_f >= first_baron_t and last_k < last_s)
+        if last_k < last_s and not despawned:
+            out[key] = {
+                "state": "alive",
+                "countdown_s": 0.0,
+                "timer_text": "ALIVE",
+                "spawned_at": float(last_s),
+            }
+        else:
+            if fut_s:
+                cd_s = max(0.0, float(fut_s[0] - t_f))
+                out[key] = {
+                    "state": "dead",
+                    "countdown_s": round(cd_s, 2),
+                    "timer_text": fmt_time(round(cd_s)),
+                    "next_spawn_t": float(fut_s[0]),
+                }
+            elif key in respawn_cd and last_k >= last_s:
+                est_next = last_k + respawn_cd[key]
+                cd_s = max(0.0, float(est_next - t_f))
+                out[key] = {
+                    "state": "dead",
+                    "countdown_s": round(cd_s, 2),
+                    "timer_text": fmt_time(round(cd_s)),
+                    "next_spawn_t": float(est_next),
+                }
+            else:
+                out[key] = {
+                    "state": "dead",
+                    "countdown_s": None,
+                    "timer_text": "CLEARED",
+                    "next_spawn_t": None,
+                }
+
+    # 2. Void Grubs (waves of 3 grubs)
+    g_spawns = sorted(float(e["t"]) for e in obj_events if e.get("family") == "grub" and e.get("action") == "spawn")
+    g_kills = sorted(float(e["t"]) for e in obj_events if e.get("family") == "grub" and e.get("action") == "kill")
+    waves: list[tuple[float, int]] = []
+    for gs in g_spawns:
+        if not waves or (gs - waves[-1][0]) > 5.0:
+            waves.append((gs, 1))
+        else:
+            waves[-1] = (waves[-1][0], waves[-1][1] + 1)
+
+    past_w = [w for w in waves if w[0] <= t_f + 1e-6]
+    fut_w = [w for w in waves if w[0] > t_f + 1e-6]
+    if not past_w:
+        target_t = fut_w[0][0] if fut_w else default_first["grub"]
+        cd_s = max(0.0, float(target_t - t_f))
+        out["grub"] = {
+            "state": "not_spawned",
+            "countdown_s": round(cd_s, 2),
+            "timer_text": fmt_time(round(cd_s)),
+            "next_spawn_t": float(target_t),
+            "alive_count": 0,
+        }
+    else:
+        w_t, w_cnt = past_w[-1]
+        kills_since = sum(1 for k in g_kills if w_t <= k <= t_f + 1e-6)
+        alive_cnt = 0 if (t_f >= first_herald_t and not fut_w and kills_since < w_cnt and t_f > w_t + 240.0) else max(0, w_cnt - kills_since)
+        if alive_cnt > 0:
+            out["grub"] = {
+                "state": "alive",
+                "countdown_s": 0.0,
+                "timer_text": f"ALIVE ({alive_cnt}/{w_cnt})",
+                "spawned_at": float(w_t),
+                "alive_count": int(alive_cnt),
+            }
+        elif fut_w:
+            cd_s = max(0.0, float(fut_w[0][0] - t_f))
+            out["grub"] = {
+                "state": "dead",
+                "countdown_s": round(cd_s, 2),
+                "timer_text": fmt_time(round(cd_s)),
+                "next_spawn_t": float(fut_w[0][0]),
+                "alive_count": 0,
+            }
+        else:
+            out["grub"] = {
+                "state": "dead",
+                "countdown_s": None,
+                "timer_text": "CLEARED",
+                "next_spawn_t": None,
+                "alive_count": 0,
+            }
+    return out
 
 
 def build_replay_payload(
@@ -756,6 +1033,9 @@ def build_replay_payload(
     timelines: Mapping[str, Any] | None = None,
     annotations: Sequence[Any] | None = None,
     artifacts_dir: Path | None = None,
+    highlight_player_id: str | None = None,
+    clip_window: tuple[float, float] | list[float] | None = None,
+    auto_play: bool = False,
 ) -> dict[str, Any]:
     """Serialize one game's raw player samples (~2s), kills, objectives, timelines, and annotations."""
     players = prepare_player_samples(raw_states)
@@ -774,15 +1054,19 @@ def build_replay_payload(
     if timelines is None:
         timelines_dict: dict[str, Any] = {
             "wp_blue": load_game_wp_timeline(game_id, artifacts_dir=artifacts_dir),
+            "gold_diff": build_gold_diff_timeline(players, min_t, max_t),
         }
     else:
         timelines_dict = {str(k): list(v) for k, v in timelines.items()}
         if "wp_blue" not in timelines_dict:
             timelines_dict["wp_blue"] = load_game_wp_timeline(game_id, artifacts_dir=artifacts_dir)
+        if "gold_diff" not in timelines_dict:
+            timelines_dict["gold_diff"] = build_gold_diff_timeline(players, min_t, max_t)
     if annotations is None:
         annotations_list: list[Any] = load_game_pattern_annotations(game_id, artifacts_dir=artifacts_dir)
     else:
         annotations_list = list(annotations)
+    pattern_labels = load_pattern_labels(artifacts_dir=artifacts_dir)
     kill_log = build_kill_log(events, raw_states, game_id, series_id)
     kills_list: list[dict[str, Any]] = []
     for r in kill_log.itertuples(index=False):
@@ -822,9 +1106,15 @@ def build_replay_payload(
         })
 
     obj_events: list[dict[str, Any]] = []
+    atakhan_pos: list[float] = [2550.0, 12450.0]
     if objectives is not None and not objectives.empty:
         for r in objectives.sort_values("t_seconds").itertuples(index=False):
             team_side = sides.get(str(r.team_id)) if pd.notna(r.team_id) else None
+            if str(r.objective_family) == "atakhan" and pd.notna(getattr(r, "x", None)) and pd.notna(getattr(r, "y", None)):
+                if float(r.x) > float(r.y):
+                    atakhan_pos = [12450.0, 2550.0]
+                else:
+                    atakhan_pos = [2550.0, 12450.0]
             obj_events.append({
                 "t": float(r.t_seconds),
                 "family": str(r.objective_family),
@@ -850,6 +1140,9 @@ def build_replay_payload(
         "pits": {
             "dragon": [float(DRAGON_PIT[0]), float(DRAGON_PIT[1])],
             "baron": [float(BARON_PIT[0]), float(BARON_PIT[1])],
+            "grub": [3550.0, 11400.0],
+            "herald": [6450.0, 9550.0],
+            "atakhan": atakhan_pos,
         },
         "teams": {
             "blue": side_name.get("blue", "Blue"),
@@ -861,6 +1154,10 @@ def build_replay_payload(
         "players": players,
         "timelines": timelines_dict,
         "annotations": annotations_list,
+        "pattern_labels": pattern_labels,
+        "highlight_player_id": str(highlight_player_id) if highlight_player_id is not None else None,
+        "clip_window": [float(clip_window[0]), float(clip_window[1])] if clip_window is not None else None,
+        "auto_play": bool(auto_play),
     }
 
 
@@ -874,7 +1171,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 <meta charset="utf-8" />
 <style>
   * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-  body {{ margin: 0; padding: 6px 4px; background: transparent; color: #e6edf3; overflow-x: hidden; }}
+  body {{ margin: 0; padding: 6px 4px 14px 4px; background: transparent; color: #e6edf3; overflow-x: hidden; }}
   .toolbar {{
     display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
     background: #111822; border: 1px solid #263244; border-radius: 8px;
@@ -896,7 +1193,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     font-size: 13px; font-weight: 600; color: #f0f6fc; min-width: 175px; text-align: right;
   }}
   .main-grid {{
-    display: grid; grid-template-columns: 560px minmax(300px, 1fr); gap: 14px; align-items: start;
+    display: grid; grid-template-columns: 560px minmax(320px, 1fr); gap: 14px; align-items: start;
   }}
   @media (max-width: 920px) {{
     .main-grid {{ grid-template-columns: 1fr; }}
@@ -913,15 +1210,36 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     margin-top: 6px; font-size: 12px; color: #8b949e;
     display: flex; justify-content: space-between; width: 100%; padding: 0 4px;
   }}
+  .macro-callout {{
+    width: 100%; margin-top: 8px; padding: 8px 10px;
+    background: rgba(210, 153, 34, 0.14); border: 1px solid #d29922; border-radius: 6px;
+    font-size: 12px; line-height: 1.45; color: #f0f6fc;
+  }}
+  .macro-callout.active-neg {{
+    background: rgba(248, 81, 73, 0.16); border-color: #f85149;
+  }}
+  .macro-callout-title {{
+    font-weight: 700; font-size: 13px; color: #ffdf5d; margin-bottom: 2px;
+  }}
   .wp-chart-wrap {{
     width: 100%; margin-top: 8px; padding-top: 6px; border-top: 1px solid #1f2a38;
   }}
   .wp-chart-header {{
-    display: flex; justify-content: space-between; align-items: center;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px;
     font-size: 12px; font-weight: 600; color: #c9d1d9; padding: 0 4px 4px 4px;
   }}
+  .chart-legend {{
+    display: flex; align-items: center; gap: 10px; font-size: 11px; color: #8b949e; padding: 0 4px 4px 4px; width: 100%;
+  }}
+  .legend-dot {{
+    display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle;
+  }}
   #wp-timeline-canvas {{
-    width: 540px; height: 86px; max-width: 100%; display: block;
+    width: 540px; height: 150px; max-width: 100%; display: block;
+    background: #0b131e; border: 1px solid #1f2a38; border-radius: 4px; cursor: pointer;
+  }}
+  #gold-timeline-canvas {{
+    width: 540px; height: 145px; max-width: 100%; display: block;
     background: #0b131e; border: 1px solid #1f2a38; border-radius: 4px; cursor: pointer;
   }}
   .side-panel {{
@@ -933,6 +1251,17 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   .panel-title {{
     font-size: 14px; font-weight: 700; margin: 0 0 6px 0; color: #f0f6fc;
     display: flex; justify-content: space-between; align-items: center;
+  }}
+  .gold-diff-banner {{
+    display: flex; justify-content: space-between; align-items: baseline;
+    padding: 6px 10px; border-radius: 6px; background: #0b131e; border: 1px solid #1f2a38;
+    font-variant-numeric: tabular-nums;
+  }}
+  .gold-diff-main {{
+    font-size: 18px; font-weight: 800; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }}
+  .gold-diff-sub {{
+    font-size: 11.5px; color: #8b949e; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }}
   table.stat-table {{
     width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums;
@@ -983,18 +1312,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
         <span>Movement between samples is interpolated.</span>
         <span id="deep-link-code" style="font-family:monospace;color:#6bb8ff;"></span>
       </div>
-      <div class="wp-chart-wrap">
-        <div class="wp-chart-header">
-          <span id="wp-chart-title">Blue win probability (model estimate)</span>
-          <span id="wp-current-val" style="font-family:monospace;color:#6bb8ff;">--</span>
-        </div>
-        <canvas id="wp-timeline-canvas" width="540" height="86"></canvas>
-        <div id="wp-annotation-info" class="interp-note" style="margin-top:4px;"></div>
-      </div>
-    </div>
-
-    <div class="side-panel">
-      <div class="panel-card">
+      <div class="panel-card" style="width:100%;margin-top:8px;">
         <div class="panel-title">Objectives</div>
         <table class="stat-table">
           <thead>
@@ -1008,26 +1326,65 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
         </table>
         <div id="objective-timers" class="timers-box"></div>
       </div>
+    </div>
+
+    <div class="side-panel">
+      <div id="macro-callout-banner" class="macro-callout" style="margin-top:0;">
+        <div id="macro-callout-title" class="macro-callout-title">Detected Macro Ideas (On-Screen Live Feed)</div>
+        <div id="macro-callout-body">Scrub or play to see active macro patterns and coaching callouts on screen.</div>
+      </div>
 
       <div class="panel-card">
-        <div class="panel-title">Players</div>
-        <table class="stat-table">
-          <thead>
-            <tr>
-              <th>Role</th>
-              <th>Champion</th>
-              <th>Player</th>
-              <th>Side</th>
-              <th>Lv</th>
-              <th>HP</th>
-              <th>Gold</th>
-              <th>State</th>
-            </tr>
-          </thead>
-          <tbody id="players-tbody"></tbody>
-        </table>
+        <div class="wp-chart-header" style="padding-top:0;">
+          <span id="wp-chart-title">Blue win probability (model estimate)</span>
+          <span id="wp-current-val" style="font-family:monospace;color:#6bb8ff;">--</span>
+        </div>
+        <div id="wp-legend" class="chart-legend">
+          <span><span class="legend-dot" style="background:#388bfd;"></span>Blue WP (&gt;50% Blue lead)</span>
+          <span><span class="legend-dot" style="background:#f85149;"></span>Red WP (&lt;50% Red lead)</span>
+          <span style="border-bottom:1px dashed #e6edf3;padding-bottom:1px;">50% reference line</span>
+        </div>
+        <canvas id="wp-timeline-canvas" width="540" height="150"></canvas>
+        <div id="wp-annotation-info" class="interp-note" style="margin-top:4px;"></div>
+      </div>
+
+      <div class="panel-card" id="team-gold-diff-card">
+        <div class="panel-title">
+          <span id="gold-chart-title">Team gold difference (Blue minus Red)</span>
+          <span id="team-gold-leader-pill" class="side-pill side-blue">EVEN</span>
+        </div>
+        <div class="gold-diff-banner" style="margin-bottom:6px;">
+          <span id="team-gold-diff-val" class="gold-diff-main">0 g</span>
+          <span id="team-gold-totals" class="gold-diff-sub">Blue 0 | Red 0</span>
+          <span id="gold-chart-current-val" style="display:none;">0 g</span>
+        </div>
+        <div id="gold-legend" class="chart-legend">
+          <span><span class="legend-dot" style="background:#388bfd;"></span>Blue gold lead (&gt; 0)</span>
+          <span><span class="legend-dot" style="background:#f85149;"></span>Red gold lead (&lt; 0)</span>
+          <span style="border-bottom:1px dashed #e6edf3;padding-bottom:1px;">0 g reference line</span>
+        </div>
+        <canvas id="gold-timeline-canvas" width="540" height="145"></canvas>
       </div>
     </div>
+  </div>
+
+  <div class="panel-card" id="bottom-players-card" style="margin-top:10px;">
+    <div class="panel-title">Players</div>
+    <table class="stat-table">
+      <thead>
+        <tr>
+          <th>Role</th>
+          <th>Champion</th>
+          <th>Player</th>
+          <th>Side</th>
+          <th>Lv</th>
+          <th>HP</th>
+          <th>Gold</th>
+          <th>State</th>
+        </tr>
+      </thead>
+      <tbody id="players-tbody"></tbody>
+    </table>
   </div>
 
 <script>
@@ -1038,6 +1395,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   const MAX_SPEED_UPS = DATA.max_walk_speed_ups || 600.0;
   const MAX_GAP_S = DATA.max_interp_gap_s || 10.0;
   const KILL_WINDOW_S = DATA.kill_window_s || 15.0;
+  const PATTERN_LABELS = DATA.pattern_labels || {{}};
 
   const canvas = document.getElementById("minimap-canvas");
   const ctx = canvas.getContext("2d");
@@ -1050,16 +1408,41 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   const wpCanvas = document.getElementById("wp-timeline-canvas");
   const wpCtx = wpCanvas.getContext("2d");
   const WP_W = 540;
-  const WP_H = 86;
+  const WP_H = 150;
   wpCanvas.width = WP_W * dpr;
   wpCanvas.height = WP_H * dpr;
   wpCtx.scale(dpr, dpr);
+
+  const goldCanvas = document.getElementById("gold-timeline-canvas");
+  const goldCtx = goldCanvas.getContext("2d");
+  const GOLD_W = 540;
+  const GOLD_H = 145;
+  goldCanvas.width = GOLD_W * dpr;
+  goldCanvas.height = GOLD_H * dpr;
+  goldCtx.scale(dpr, dpr);
+
   const wpCurrentVal = document.getElementById("wp-current-val");
   const wpAnnotationInfo = document.getElementById("wp-annotation-info");
+  const macroCalloutBanner = document.getElementById("macro-callout-banner");
+  const macroCalloutTitle = document.getElementById("macro-callout-title");
+  const macroCalloutBody = document.getElementById("macro-callout-body");
+  const goldChartCurrentVal = document.getElementById("gold-chart-current-val");
+  const teamGoldDiffVal = document.getElementById("team-gold-diff-val");
+  const teamGoldTotals = document.getElementById("team-gold-totals");
+  const teamGoldLeaderPill = document.getElementById("team-gold-leader-pill");
+
   const wpSeries = (DATA.timelines && Array.isArray(DATA.timelines.wp_blue)) ? DATA.timelines.wp_blue : [];
+  const goldSeries = (DATA.timelines && Array.isArray(DATA.timelines.gold_diff)) ? DATA.timelines.gold_diff : [];
   const annotations = Array.isArray(DATA.annotations) ? DATA.annotations : [];
   const playerById = {{}};
   DATA.players.forEach(function(p) {{ playerById[String(p.player_id)] = p; }});
+
+  let maxAbsGoldDiff = 5000.0;
+  for (let i = 0; i < goldSeries.length; i++) {{
+    const av = Math.abs(Number(goldSeries[i][1]) || 0);
+    if (av > maxAbsGoldDiff) maxAbsGoldDiff = av;
+  }}
+  maxAbsGoldDiff = Math.ceil(maxAbsGoldDiff / 1000.0) * 1000.0;
 
   const playBtn = document.getElementById("play-pause-btn");
   const scrubber = document.getElementById("time-scrubber");
@@ -1078,7 +1461,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 
   const state = {{
     currentT: Number(DATA.initial_t),
-    isPlaying: false,
+    isPlaying: Boolean(DATA.auto_play),
     speed: 1,
     lastRafTs: null,
     lastDomUpdateTs: 0,
@@ -1086,10 +1469,20 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     frameCount: 0,
     lastFramePlayers: [],
     currentWpBlue: null,
+    currentGoldDiff: 0,
+    currentBlueGold: 0,
+    currentRedGold: 0,
+    objectiveMarkers: {{}},
+    activeMacroIdeas: [],
     selectedAnnotation: null,
+    highlightPlayerId: DATA.highlight_player_id ? String(DATA.highlight_player_id) : null,
+    clipWindow: Array.isArray(DATA.clip_window) && DATA.clip_window.length === 2 ? [Number(DATA.clip_window[0]), Number(DATA.clip_window[1])] : null,
   }};
   window.__replayState = state;
   window.__replayData = DATA;
+  if (state.isPlaying) {{
+    playBtn.textContent = "\u23f8 Pause";
+  }}
 
   const mapImg = new Image();
   let mapLoaded = false;
@@ -1099,14 +1492,143 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   }}
 
   function fmtTime(sec) {{
-    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const s = Math.max(0, Math.round(Number(sec) || 0));
     const m = Math.floor(s / 60);
     const r = s % 60;
     return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
   }}
 
+  function fmtSignedGold(g) {{
+    const v = Math.round(Number(g) || 0);
+    if (v > 0) return "Blue +" + v.toLocaleString() + " g";
+    if (v < 0) return "Red +" + Math.abs(v).toLocaleString() + " g";
+    return "Even (0 g)";
+  }}
+
   function toCanvasX(wx) {{ return (wx / MAP_MAX) * CSS_SIZE; }}
   function toCanvasY(wy) {{ return ((MAP_MAX - wy) / MAP_MAX) * CSS_SIZE; }}
+
+  function patternMeta(patId) {{
+    const key = String(patId || "");
+    if (PATTERN_LABELS[key]) return PATTERN_LABELS[key];
+    return {{ title: key.replace(/_/g, " "), rule: "", source_tag: "pattern" }};
+  }}
+
+  function computeObjectiveMarkerStates(t) {{
+    const tf = Number(t) || 0;
+    const defaultFirst = {{ dragon: 300.0, grub: 360.0, herald: 960.0, atakhan: 1200.0, baron: 1500.0 }};
+    const respawnCd = {{ dragon: 300.0, baron: 360.0 }};
+    const objEv = DATA.objectives || [];
+
+    const heraldSpawns = [];
+    const baronSpawns = [];
+    for (let i = 0; i < objEv.length; i++) {{
+      const e = objEv[i];
+      if (e.action === "spawn") {{
+        if (e.family === "herald") heraldSpawns.push(Number(e.t));
+        else if (e.family === "baron") baronSpawns.push(Number(e.t));
+      }}
+    }}
+    heraldSpawns.sort(function(a, b) {{ return a - b; }});
+    baronSpawns.sort(function(a, b) {{ return a - b; }});
+    const firstHeraldT = heraldSpawns.length ? heraldSpawns[0] : 895.0;
+    const firstBaronT = baronSpawns.length ? baronSpawns[0] : 1500.0;
+
+    const out = {{}};
+    const famMap = {{
+      dragon: ["dragon", "elder_dragon"],
+      baron: ["baron"],
+      herald: ["herald"],
+      atakhan: ["atakhan"],
+    }};
+
+    Object.keys(famMap).forEach(function(key) {{
+      const fams = famMap[key];
+      const spawns = [];
+      const kills = [];
+      for (let i = 0; i < objEv.length; i++) {{
+        const e = objEv[i];
+        if (fams.indexOf(e.family) === -1) continue;
+        if (e.action === "spawn") spawns.push(Number(e.t));
+        else if (e.action === "kill") kills.push(Number(e.t));
+      }}
+      spawns.sort(function(a, b) {{ return a - b; }});
+      kills.sort(function(a, b) {{ return a - b; }});
+      const pastS = spawns.filter(function(s) {{ return s <= tf + 1e-6; }});
+      const futS = spawns.filter(function(s) {{ return s > tf + 1e-6; }});
+      const pastK = kills.filter(function(k) {{ return k <= tf + 1e-6; }});
+
+      if (pastS.length === 0) {{
+        const targetT = futS.length ? futS[0] : defaultFirst[key];
+        const cd = Math.max(0.0, targetT - tf);
+        out[key] = {{ state: "not_spawned", countdown_s: Number(cd.toFixed(2)), timer_text: fmtTime(cd), next_spawn_t: targetT }};
+        return;
+      }}
+      const lastS = pastS[pastS.length - 1];
+      const lastK = pastK.length ? pastK[pastK.length - 1] : -1.0;
+      const despawned = (key === "herald" && tf >= firstBaronT && lastK < lastS);
+      if (lastK < lastS && !despawned) {{
+        out[key] = {{ state: "alive", countdown_s: 0.0, timer_text: "ALIVE", spawned_at: lastS }};
+      }} else if (futS.length > 0) {{
+        const cd = Math.max(0.0, futS[0] - tf);
+        out[key] = {{ state: "dead", countdown_s: Number(cd.toFixed(2)), timer_text: fmtTime(cd), next_spawn_t: futS[0] }};
+      }} else if (respawnCd[key] !== undefined && lastK >= lastS) {{
+        const estNext = lastK + respawnCd[key];
+        const cd = Math.max(0.0, estNext - tf);
+        out[key] = {{ state: "dead", countdown_s: Number(cd.toFixed(2)), timer_text: fmtTime(cd), next_spawn_t: estNext }};
+      }} else {{
+        out[key] = {{ state: "dead", countdown_s: null, timer_text: "CLEARED", next_spawn_t: null }};
+      }}
+    }});
+
+    // Void Grubs (waves of 3)
+    const gSpawns = [];
+    const gKills = [];
+    for (let i = 0; i < objEv.length; i++) {{
+      const e = objEv[i];
+      if (e.family !== "grub") continue;
+      if (e.action === "spawn") gSpawns.push(Number(e.t));
+      else if (e.action === "kill") gKills.push(Number(e.t));
+    }}
+    gSpawns.sort(function(a, b) {{ return a - b; }});
+    gKills.sort(function(a, b) {{ return a - b; }});
+    const waves = [];
+    for (let i = 0; i < gSpawns.length; i++) {{
+      const gs = gSpawns[i];
+      if (waves.length === 0 || (gs - waves[waves.length - 1][0]) > 5.0) {{
+        waves.push([gs, 1]);
+      }} else {{
+        waves[waves.length - 1][1] += 1;
+      }}
+    }}
+    const pastW = waves.filter(function(w) {{ return w[0] <= tf + 1e-6; }});
+    const futW = waves.filter(function(w) {{ return w[0] > tf + 1e-6; }});
+    if (pastW.length === 0) {{
+      const targetT = futW.length ? futW[0][0] : defaultFirst.grub;
+      const cd = Math.max(0.0, targetT - tf);
+      out.grub = {{ state: "not_spawned", countdown_s: Number(cd.toFixed(2)), timer_text: fmtTime(cd), next_spawn_t: targetT, alive_count: 0 }};
+    }} else {{
+      const wLast = pastW[pastW.length - 1];
+      const wT = wLast[0], wCnt = wLast[1];
+      let killsSince = 0;
+      for (let i = 0; i < gKills.length; i++) {{
+        if (gKills[i] >= wT && gKills[i] <= tf + 1e-6) killsSince++;
+      }}
+      const aliveCnt = (tf >= firstHeraldT && futW.length === 0 && killsSince < wCnt && tf > wT + 240.0)
+        ? 0
+        : Math.max(0, wCnt - killsSince);
+      if (aliveCnt > 0) {{
+        out.grub = {{ state: "alive", countdown_s: 0.0, timer_text: "ALIVE (" + aliveCnt + "/" + wCnt + ")", spawned_at: wT, alive_count: aliveCnt }};
+      }} else if (futW.length > 0) {{
+        const cd = Math.max(0.0, futW[0][0] - tf);
+        out.grub = {{ state: "dead", countdown_s: Number(cd.toFixed(2)), timer_text: fmtTime(cd), next_spawn_t: futW[0][0], alive_count: 0 }};
+      }} else {{
+        out.grub = {{ state: "dead", countdown_s: null, timer_text: "CLEARED", next_spawn_t: null, alive_count: 0 }};
+      }}
+    }}
+    return out;
+  }}
+  window.__getObjectiveMarkerStates = computeObjectiveMarkerStates;
 
   function interpolateWpAt(series, t) {{
     if (!series || series.length === 0) return null;
@@ -1132,7 +1654,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     wpCtx.fillStyle = "#0b131e";
     wpCtx.fillRect(0, 0, WP_W, WP_H);
 
-    const padL = 32, padR = 10, padT = 8, padB = 16;
+    const padL = 36, padR = 12, padT = 12, padB = 22;
     const plotW = WP_W - padL - padR;
     const plotH = WP_H - padT - padB;
     const spanT = Math.max(1.0, DATA.max_t - DATA.min_t);
@@ -1142,16 +1664,22 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     function wpToY(wp) {{
       return padT + (1.0 - Math.max(0, Math.min(1, wp))) * plotH;
     }}
+    const y50 = wpToY(0.5);
 
-    // Grid & 50% line
+    // Grid & 50% reference line
     wpCtx.save();
     wpCtx.strokeStyle = "#1f2a38";
     wpCtx.lineWidth = 1;
-    [0.0, 0.5, 1.0].forEach(function(lvl) {{
+    [0.0, 0.25, 0.5, 0.75, 1.0].forEach(function(lvl) {{
       const gy = wpToY(lvl);
       wpCtx.beginPath();
-      if (lvl === 0.5) wpCtx.setLineDash([4, 4]);
-      else wpCtx.setLineDash([]);
+      if (lvl === 0.5) {{
+        wpCtx.strokeStyle = "rgba(230, 237, 243, 0.65)";
+        wpCtx.setLineDash([4, 4]);
+      }} else {{
+        wpCtx.strokeStyle = "#1f2a38";
+        wpCtx.setLineDash([]);
+      }}
       wpCtx.moveTo(padL, gy);
       wpCtx.lineTo(padL + plotW, gy);
       wpCtx.stroke();
@@ -1161,70 +1689,70 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     wpCtx.font = "10px sans-serif";
     wpCtx.textAlign = "right";
     wpCtx.textBaseline = "middle";
-    wpCtx.fillText("100%", padL - 4, wpToY(1.0));
-    wpCtx.fillText("50%", padL - 4, wpToY(0.5));
-    wpCtx.fillText("0%", padL - 4, wpToY(0.0));
+    wpCtx.fillText("100%", padL - 5, wpToY(1.0));
+    wpCtx.fillText("50%", padL - 5, y50);
+    wpCtx.fillText("0%", padL - 5, wpToY(0.0));
     wpCtx.textAlign = "left";
     wpCtx.textBaseline = "bottom";
-    wpCtx.fillText(fmtTime(DATA.min_t), padL, WP_H - 2);
+    wpCtx.fillText(fmtTime(DATA.min_t), padL, WP_H - 3);
+    wpCtx.textAlign = "center";
+    wpCtx.fillText(fmtTime(0.5 * (DATA.min_t + DATA.max_t)), padL + plotW * 0.5, WP_H - 3);
     wpCtx.textAlign = "right";
-    wpCtx.fillText(fmtTime(DATA.max_t), padL + plotW, WP_H - 2);
+    wpCtx.fillText(fmtTime(DATA.max_t), padL + plotW, WP_H - 3);
     wpCtx.restore();
 
-    // Optional annotations: [t_start, t_end, label, player_id, value_60s]
-    let activeAnn = state.selectedAnnotation;
-    if (activeAnn && (t < Number(activeAnn[0]) - 0.5 || t > Number(activeAnn[1]) + 0.5)) {{
-      activeAnn = null;
-    }}
-    for (let i = 0; i < annotations.length; i++) {{
-      const a = annotations[i];
-      if (!Array.isArray(a) || a.length < 2) continue;
-      const t0 = Number(a[0]);
-      const t1 = Number(a[1]);
-      const ax0 = tToX(t0);
-      const ax1 = tToX(t1);
-      const val60 = a.length >= 5 ? Number(a[4]) : 0.0;
-      const isCurrent = (t >= t0 && t <= t1);
-      if (isCurrent && (!activeAnn || val60 < Number(activeAnn[4] || 0))) {{
-        activeAnn = a;
-      }}
+    // Shade Blue lead above 50% and Red lead below 50% + draw both team WP curves
+    if (wpSeries.length > 1) {{
+      // Blue > 50% area clip
       wpCtx.save();
-      wpCtx.fillStyle = isCurrent ? "rgba(248, 81, 73, 0.24)" : "rgba(210, 153, 34, 0.12)";
-      wpCtx.fillRect(Math.min(ax0, ax1), padT, Math.max(2, Math.abs(ax1 - ax0)), plotH);
-      // Small clickable mark at ax0 on top rail
-      const markY = padT + 4;
-      wpCtx.fillStyle = val60 < 0 ? "#f85149" : "#d29922";
-      wpCtx.strokeStyle = (activeAnn === a) ? "#ffffff" : "#0b131e";
-      wpCtx.lineWidth = (activeAnn === a) ? 1.5 : 0.8;
       wpCtx.beginPath();
-      wpCtx.arc(ax0, markY, (activeAnn === a) ? 3.8 : 2.8, 0, Math.PI * 2);
+      wpCtx.rect(padL, padT, plotW, y50 - padT);
+      wpCtx.clip();
+      wpCtx.fillStyle = "rgba(56, 139, 253, 0.24)";
+      wpCtx.beginPath();
+      wpCtx.moveTo(tToX(wpSeries[0][0]), y50);
+      for (let i = 0; i < wpSeries.length; i++) {{
+        wpCtx.lineTo(tToX(wpSeries[i][0]), wpToY(wpSeries[i][1]));
+      }}
+      wpCtx.lineTo(tToX(wpSeries[wpSeries.length - 1][0]), y50);
+      wpCtx.closePath();
       wpCtx.fill();
+      wpCtx.restore();
+
+      // Red > 50% (Blue < 50%) area clip
+      wpCtx.save();
+      wpCtx.beginPath();
+      wpCtx.rect(padL, y50, plotW, (padT + plotH) - y50);
+      wpCtx.clip();
+      wpCtx.fillStyle = "rgba(248, 81, 73, 0.24)";
+      wpCtx.beginPath();
+      wpCtx.moveTo(tToX(wpSeries[0][0]), y50);
+      for (let i = 0; i < wpSeries.length; i++) {{
+        wpCtx.lineTo(tToX(wpSeries[i][0]), wpToY(wpSeries[i][1]));
+      }}
+      wpCtx.lineTo(tToX(wpSeries[wpSeries.length - 1][0]), y50);
+      wpCtx.closePath();
+      wpCtx.fill();
+      wpCtx.restore();
+
+      // Red WP line (1 - wp_blue)
+      wpCtx.save();
+      wpCtx.strokeStyle = "rgba(248, 81, 73, 0.80)";
+      wpCtx.lineWidth = 1.4;
+      wpCtx.beginPath();
+      for (let i = 0; i < wpSeries.length; i++) {{
+        const px = tToX(wpSeries[i][0]);
+        const py = wpToY(1.0 - Number(wpSeries[i][1]));
+        if (i === 0) wpCtx.moveTo(px, py);
+        else wpCtx.lineTo(px, py);
+      }}
       wpCtx.stroke();
       wpCtx.restore();
-    }}
-    if (wpAnnotationInfo) {{
-      if (activeAnn) {{
-        const pInfo = playerById[String(activeAnn[3])];
-        const pLabel = pInfo ? (pInfo.player_name + " (" + pInfo.role.toUpperCase() + " " + pInfo.champion + ")") : ("player " + String(activeAnn[3]));
-        const vPts = (Number(activeAnn[4] || 0) * 100.0);
-        const vSign = vPts >= 0 ? "+" : "";
-        wpAnnotationInfo.textContent =
-          "Window [" + fmtTime(Number(activeAnn[0])) + "\u2013" + fmtTime(Number(activeAnn[1])) + "] " +
-          String(activeAnn[2]) + " \u2014 " + pLabel +
-          " | WP change in this window (60s): " + vSign + vPts.toFixed(1) + " WP pts (association, not cause)";
-      }} else if (annotations.length > 0) {{
-        wpAnnotationInfo.textContent =
-          "Pattern marks (" + annotations.length + "): click a mark on the WP timeline to jump to that moment (values show WP change in this window, not cause).";
-      }} else {{
-        wpAnnotationInfo.textContent = "";
-      }}
-    }}
 
-    // Blue WP curve
-    if (wpSeries.length > 0) {{
+      // Blue WP line
       wpCtx.save();
       wpCtx.strokeStyle = "#388bfd";
-      wpCtx.lineWidth = 1.6;
+      wpCtx.lineWidth = 2.0;
       wpCtx.beginPath();
       for (let i = 0; i < wpSeries.length; i++) {{
         const px = tToX(wpSeries[i][0]);
@@ -1236,11 +1764,78 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       wpCtx.restore();
     }}
 
+    // Annotations: [t_start, t_end, label, player_id, value_60s]
+    let activeAnn = state.selectedAnnotation;
+    if (activeAnn && (t < Number(activeAnn[0]) - 0.5 || t > Number(activeAnn[1]) + 0.5)) {{
+      activeAnn = null;
+    }}
+    const currentAnns = [];
+    for (let i = 0; i < annotations.length; i++) {{
+      const a = annotations[i];
+      if (!Array.isArray(a) || a.length < 2) continue;
+      const t0 = Number(a[0]);
+      const t1 = Number(a[1]);
+      const ax0 = tToX(t0);
+      const ax1 = tToX(t1);
+      const val60 = a.length >= 5 ? Number(a[4]) : 0.0;
+      const isCurrent = (t >= t0 && t <= t1);
+      if (isCurrent) {{
+        currentAnns.push(a);
+        if (!activeAnn || val60 < Number(activeAnn[4] || 0)) {{
+          activeAnn = a;
+        }}
+      }}
+      wpCtx.save();
+      wpCtx.fillStyle = isCurrent ? "rgba(248, 81, 73, 0.25)" : "rgba(210, 153, 34, 0.10)";
+      wpCtx.fillRect(Math.min(ax0, ax1), padT, Math.max(2, Math.abs(ax1 - ax0)), plotH);
+      const markY = padT + 4;
+      wpCtx.fillStyle = val60 < 0 ? "#f85149" : "#d29922";
+      wpCtx.strokeStyle = (activeAnn === a) ? "#ffffff" : "#0b131e";
+      wpCtx.lineWidth = (activeAnn === a) ? 1.5 : 0.8;
+      wpCtx.beginPath();
+      wpCtx.arc(ax0, markY, (activeAnn === a) ? 3.8 : 2.8, 0, Math.PI * 2);
+      wpCtx.fill();
+      wpCtx.stroke();
+      wpCtx.restore();
+    }}
+    state.activeMacroIdeas = currentAnns;
+
+    if (wpAnnotationInfo) {{
+      if (activeAnn) {{
+        const pInfo = playerById[String(activeAnn[3])];
+        const pLabel = pInfo ? (pInfo.player_name + " (" + pInfo.role.toUpperCase() + " " + pInfo.champion + ")") : ("player " + String(activeAnn[3]));
+        const meta = patternMeta(activeAnn[2]);
+        const vPts = (Number(activeAnn[4] || 0) * 100.0);
+        const vSign = vPts >= 0 ? "+" : "";
+        wpAnnotationInfo.textContent =
+          "Window [" + fmtTime(Number(activeAnn[0])) + "\u2013" + fmtTime(Number(activeAnn[1])) + "] " +
+          meta.title + " (" + String(activeAnn[2]) + ") \u2014 " + pLabel +
+          " | WP change in this window (60s): " + vSign + vPts.toFixed(1) + " WP pts (association, not cause)";
+        if (macroCalloutBanner) {{
+          macroCalloutBanner.className = "macro-callout active-neg";
+          macroCalloutTitle.textContent = "Detected Macro Idea: " + meta.title + " [" + fmtTime(Number(activeAnn[0])) + "\u2013" + fmtTime(Number(activeAnn[1])) + "]";
+          macroCalloutBody.textContent =
+            pLabel + " | " + (meta.rule ? ("Rule: " + meta.rule + " | ") : "") +
+            "WP change in this window (60s): " + vSign + vPts.toFixed(1) + " WP pts (association, not cause)";
+        }}
+      }} else if (annotations.length > 0) {{
+        wpAnnotationInfo.textContent =
+          "Pattern marks (" + annotations.length + "): click a mark on the WP timeline to jump to that moment (values show WP change in this window, not cause).";
+        if (macroCalloutBanner) {{
+          macroCalloutBanner.className = "macro-callout";
+          macroCalloutTitle.textContent = "Detected Macro Ideas (" + annotations.length + " in this game)";
+          macroCalloutBody.textContent = "No macro pattern active at " + fmtTime(t) + " \u2014 click any mark on the WP timeline or play forward to view on-screen callouts.";
+        }}
+      }} else {{
+        wpAnnotationInfo.textContent = "";
+      }}
+    }}
+
     // Playhead synced to playback
     const phX = tToX(t);
     wpCtx.save();
     wpCtx.strokeStyle = "#f0f6fc";
-    wpCtx.lineWidth = 1.4;
+    wpCtx.lineWidth = 1.5;
     wpCtx.beginPath();
     wpCtx.moveTo(phX, padT);
     wpCtx.lineTo(phX, padT + plotH);
@@ -1249,37 +1844,171 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     const curWp = interpolateWpAt(wpSeries, t);
     state.currentWpBlue = curWp;
     if (curWp !== null) {{
-      const phY = wpToY(curWp);
+      const phYBlue = wpToY(curWp);
+      const phYRed = wpToY(1.0 - curWp);
+      wpCtx.fillStyle = "#f85149";
+      wpCtx.strokeStyle = "#ffffff";
+      wpCtx.lineWidth = 1.2;
+      wpCtx.beginPath();
+      wpCtx.arc(phX, phYRed, 3.0, 0, Math.PI * 2);
+      wpCtx.fill();
+      wpCtx.stroke();
+
       wpCtx.fillStyle = "#388bfd";
       wpCtx.strokeStyle = "#ffffff";
       wpCtx.lineWidth = 1.5;
       wpCtx.beginPath();
-      wpCtx.arc(phX, phY, 3.5, 0, Math.PI * 2);
+      wpCtx.arc(phX, phYBlue, 3.8, 0, Math.PI * 2);
       wpCtx.fill();
       wpCtx.stroke();
     }}
     wpCtx.restore();
   }}
 
+  function renderGoldChart(t) {{
+    goldCtx.clearRect(0, 0, GOLD_W, GOLD_H);
+    goldCtx.fillStyle = "#0b131e";
+    goldCtx.fillRect(0, 0, GOLD_W, GOLD_H);
+
+    const padL = 42, padR = 12, padT = 12, padB = 22;
+    const plotW = GOLD_W - padL - padR;
+    const plotH = GOLD_H - padT - padB;
+    const spanT = Math.max(1.0, DATA.max_t - DATA.min_t);
+    function tToX(sec) {{
+      return padL + Math.max(0, Math.min(1, (sec - DATA.min_t) / spanT)) * plotW;
+    }}
+    function gToY(g) {{
+      const norm = Math.max(-1.0, Math.min(1.0, (Number(g) || 0) / maxAbsGoldDiff));
+      return padT + (0.5 - 0.5 * norm) * plotH;
+    }}
+    const y0 = gToY(0.0);
+
+    // Grid & 0g reference line
+    goldCtx.save();
+    [-maxAbsGoldDiff, 0.0, maxAbsGoldDiff].forEach(function(lvl) {{
+      const gy = gToY(lvl);
+      goldCtx.beginPath();
+      if (lvl === 0.0) {{
+        goldCtx.strokeStyle = "rgba(230, 237, 243, 0.65)";
+        goldCtx.setLineDash([4, 4]);
+      }} else {{
+        goldCtx.strokeStyle = "#1f2a38";
+        goldCtx.setLineDash([]);
+      }}
+      goldCtx.moveTo(padL, gy);
+      goldCtx.lineTo(padL + plotW, gy);
+      goldCtx.stroke();
+    }});
+    goldCtx.setLineDash([]);
+    goldCtx.fillStyle = "#8b949e";
+    goldCtx.font = "10px sans-serif";
+    goldCtx.textAlign = "right";
+    goldCtx.textBaseline = "middle";
+    goldCtx.fillText("+" + Math.round(maxAbsGoldDiff / 1000) + "k", padL - 5, gToY(maxAbsGoldDiff));
+    goldCtx.fillText("0", padL - 5, y0);
+    goldCtx.fillText("-" + Math.round(maxAbsGoldDiff / 1000) + "k", padL - 5, gToY(-maxAbsGoldDiff));
+    goldCtx.textAlign = "left";
+    goldCtx.textBaseline = "bottom";
+    goldCtx.fillText(fmtTime(DATA.min_t), padL, GOLD_H - 3);
+    goldCtx.textAlign = "center";
+    goldCtx.fillText(fmtTime(0.5 * (DATA.min_t + DATA.max_t)), padL + plotW * 0.5, GOLD_H - 3);
+    goldCtx.textAlign = "right";
+    goldCtx.fillText(fmtTime(DATA.max_t), padL + plotW, GOLD_H - 3);
+    goldCtx.restore();
+
+    if (goldSeries.length > 1) {{
+      // Blue lead (> 0) shaded area
+      goldCtx.save();
+      goldCtx.beginPath();
+      goldCtx.rect(padL, padT, plotW, y0 - padT);
+      goldCtx.clip();
+      goldCtx.fillStyle = "rgba(56, 139, 253, 0.28)";
+      goldCtx.beginPath();
+      goldCtx.moveTo(tToX(goldSeries[0][0]), y0);
+      for (let i = 0; i < goldSeries.length; i++) {{
+        goldCtx.lineTo(tToX(goldSeries[i][0]), gToY(goldSeries[i][1]));
+      }}
+      goldCtx.lineTo(tToX(goldSeries[goldSeries.length - 1][0]), y0);
+      goldCtx.closePath();
+      goldCtx.fill();
+      goldCtx.strokeStyle = "#388bfd";
+      goldCtx.lineWidth = 2.0;
+      goldCtx.beginPath();
+      for (let i = 0; i < goldSeries.length; i++) {{
+        const px = tToX(goldSeries[i][0]), py = gToY(goldSeries[i][1]);
+        if (i === 0) goldCtx.moveTo(px, py);
+        else goldCtx.lineTo(px, py);
+      }}
+      goldCtx.stroke();
+      goldCtx.restore();
+
+      // Red lead (< 0) shaded area
+      goldCtx.save();
+      goldCtx.beginPath();
+      goldCtx.rect(padL, y0, plotW, (padT + plotH) - y0);
+      goldCtx.clip();
+      goldCtx.fillStyle = "rgba(248, 81, 73, 0.28)";
+      goldCtx.beginPath();
+      goldCtx.moveTo(tToX(goldSeries[0][0]), y0);
+      for (let i = 0; i < goldSeries.length; i++) {{
+        goldCtx.lineTo(tToX(goldSeries[i][0]), gToY(goldSeries[i][1]));
+      }}
+      goldCtx.lineTo(tToX(goldSeries[goldSeries.length - 1][0]), y0);
+      goldCtx.closePath();
+      goldCtx.fill();
+      goldCtx.strokeStyle = "#f85149";
+      goldCtx.lineWidth = 2.0;
+      goldCtx.beginPath();
+      for (let i = 0; i < goldSeries.length; i++) {{
+        const px = tToX(goldSeries[i][0]), py = gToY(goldSeries[i][1]);
+        if (i === 0) goldCtx.moveTo(px, py);
+        else goldCtx.lineTo(px, py);
+      }}
+      goldCtx.stroke();
+      goldCtx.restore();
+    }}
+
+    // Playhead synced to playback
+    const phX = tToX(t);
+    goldCtx.save();
+    goldCtx.strokeStyle = "#f0f6fc";
+    goldCtx.lineWidth = 1.5;
+    goldCtx.beginPath();
+    goldCtx.moveTo(phX, padT);
+    goldCtx.lineTo(phX, padT + plotH);
+    goldCtx.stroke();
+
+    const curG = state.currentGoldDiff;
+    const phY = gToY(curG);
+    goldCtx.fillStyle = curG >= 0 ? "#388bfd" : "#f85149";
+    goldCtx.strokeStyle = "#ffffff";
+    goldCtx.lineWidth = 1.5;
+    goldCtx.beginPath();
+    goldCtx.arc(phX, phY, 3.8, 0, Math.PI * 2);
+    goldCtx.fill();
+    goldCtx.stroke();
+    goldCtx.restore();
+  }}
+
   function interpolatePlayerAt(samples, t) {{
     if (!samples || samples.length === 0) {{
-      return {{ t: t, x: 0, y: 0, alive: false, hp_pct: 0, level: 1, gold: 0, position_unknown: true, mode: "unknown" }};
+      return {{ t: t, x: 0, y: 0, alive: false, hp_pct: 0, level: 1, gold: 0, net_worth: 0, position_unknown: true, mode: "unknown" }};
     }}
     const n = samples.length;
     if (t <= samples[0].t) {{
       const s0 = samples[0];
       return {{
         t: t, x: s0.x, y: s0.y, alive: s0.alive, hp_pct: s0.hp_pct,
-        level: s0.level, gold: s0.gold, position_unknown: false,
-        mode: s0.alive ? "clamp" : "dead"
+        level: s0.level, gold: s0.gold, net_worth: (s0.net_worth !== undefined ? s0.net_worth : s0.gold),
+        position_unknown: false, mode: s0.alive ? "clamp" : "dead"
       }};
     }}
     if (t >= samples[n - 1].t) {{
       const sl = samples[n - 1];
       return {{
         t: t, x: sl.x, y: sl.y, alive: sl.alive, hp_pct: sl.hp_pct,
-        level: sl.level, gold: sl.gold, position_unknown: false,
-        mode: sl.alive ? "clamp" : "dead"
+        level: sl.level, gold: sl.gold, net_worth: (sl.net_worth !== undefined ? sl.net_worth : sl.gold),
+        position_unknown: false, mode: sl.alive ? "clamp" : "dead"
       }};
     }}
     let lo = 0, hi = n - 1;
@@ -1293,8 +2022,8 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     if (Math.abs(t - s1.t) <= 1e-6) {{
       return {{
         t: t, x: s1.x, y: s1.y, alive: s1.alive, hp_pct: s1.hp_pct,
-        level: s1.level, gold: s1.gold, position_unknown: false,
-        mode: s1.alive ? "exact" : "dead"
+        level: s1.level, gold: s1.gold, net_worth: (s1.net_worth !== undefined ? s1.net_worth : s1.gold),
+        position_unknown: false, mode: s1.alive ? "exact" : "dead"
       }};
     }}
     const dt = s1.t - s0.t;
@@ -1302,41 +2031,37 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     const dy = s1.y - s0.y;
     const dist = Math.hypot(dx, dy);
     const speed = dt > 0 ? (dist / dt) : 0;
+    const nw0 = (s0.net_worth !== undefined ? s0.net_worth : s0.gold);
 
-    // 1. Dead player: stay grey at death spot, never glide; snaps to fountain at s1.t when s1.alive is true
     if (!s0.alive) {{
       return {{
         t: t, x: s0.x, y: s0.y, alive: false, hp_pct: 0.0,
-        level: s0.level, gold: s0.gold, position_unknown: false, mode: "dead"
+        level: s0.level, gold: s0.gold, net_worth: nw0, position_unknown: false, mode: "dead"
       }};
     }}
-    // 2. Gap > 10 s: do not interpolate; fade dot to indicate position is unknown
     if (dt > MAX_GAP_S) {{
       return {{
         t: t, x: s0.x, y: s0.y, alive: s0.alive, hp_pct: s0.hp_pct,
-        level: s0.level, gold: s0.gold, position_unknown: true, mode: "unknown"
+        level: s0.level, gold: s0.gold, net_worth: nw0, position_unknown: true, mode: "unknown"
       }};
     }}
-    // 3. Jump > 600 units/s (recall or teleport): hold position and snap at s1.t
     if (speed > MAX_SPEED_UPS) {{
       return {{
         t: t, x: s0.x, y: s0.y, alive: s0.alive, hp_pct: s0.hp_pct,
-        level: s0.level, gold: s0.gold, position_unknown: false, mode: "snap"
+        level: s0.level, gold: s0.gold, net_worth: nw0, position_unknown: false, mode: "snap"
       }};
     }}
-    // 4. Normal walking movement: linear interpolation
     const alpha = dt > 0 ? ((t - s0.t) / dt) : 0.0;
     const ix = s0.x + alpha * dx;
     const iy = s0.y + alpha * dy;
     const ihp = s1.alive ? (s0.hp_pct + alpha * (s1.hp_pct - s0.hp_pct)) : s0.hp_pct;
     return {{
       t: t, x: ix, y: iy, alive: true, hp_pct: Math.max(0, Math.min(1, ihp)),
-      level: s0.level, gold: s0.gold, position_unknown: false, mode: "interp"
+      level: s0.level, gold: s0.gold, net_worth: nw0, position_unknown: false, mode: "interp"
     }};
   }}
   window.__interpolatePlayerAt = interpolatePlayerAt;
 
-  // Build static table rows once so DOM nodes never unmount or fade
   const objDefs = [
     ["Dragons", "dragon", "kill"],
     ["Void Grubs", "grub", "kill"],
@@ -1400,30 +2125,6 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     return {{ lv: tdLv, hpFill: hpFill, hpTxt: hpTxt, gold: tdGold, state: tdState }};
   }});
 
-  function nextSpawnStatus(family, t) {{
-    let lastSpawn = null, lastKill = null, nextSpawn = null;
-    for (let i = 0; i < DATA.objectives.length; i++) {{
-      const e = DATA.objectives[i];
-      if (e.family !== family) continue;
-      if (e.action === "spawn") {{
-        if (e.t <= t) {{
-          if (lastSpawn === null || e.t > lastSpawn) lastSpawn = e.t;
-        }} else {{
-          if (nextSpawn === null || e.t < nextSpawn) nextSpawn = e.t;
-        }}
-      }} else if (e.action === "kill" && e.t <= t) {{
-        if (lastKill === null || e.t > lastKill) lastKill = e.t;
-      }}
-    }}
-    if (lastSpawn !== null && (lastKill === null || lastKill < lastSpawn)) {{
-      return "UP for " + fmtTime(t - lastSpawn);
-    }}
-    if (nextSpawn !== null) {{
-      return "spawns in " + fmtTime(nextSpawn - t);
-    }}
-    return "no more spawns";
-  }}
-
   function drawStrokedText(text, x, y, fillStyle, font, align, baseline) {{
     ctx.save();
     ctx.font = font;
@@ -1438,43 +2139,208 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     ctx.restore();
   }}
 
+  function drawOriginalRiftMap() {{
+    // Clean, original programmatic vector map (no Riot/League trademarked artwork)
+    ctx.save();
+    const grad = ctx.createLinearGradient(0, CSS_SIZE, CSS_SIZE, 0);
+    grad.addColorStop(0.0, "#071422");
+    grad.addColorStop(0.5, "#091820");
+    grad.addColorStop(1.0, "#1c0e16");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, CSS_SIZE, CSS_SIZE);
+
+    // River corridor
+    ctx.strokeStyle = "rgba(45, 136, 184, 0.36)";
+    ctx.lineWidth = 28;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(2200), toCanvasY(12800));
+    ctx.lineTo(toCanvasX(5007), toCanvasY(10471));
+    ctx.lineTo(toCanvasX(7500), toCanvasY(7500));
+    ctx.lineTo(toCanvasX(9866), toCanvasY(4414));
+    ctx.lineTo(toCanvasX(12800), toCanvasY(2200));
+    ctx.stroke();
+
+    // Lanes (Top, Mid, Bot)
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.lineWidth = 16;
+    ctx.lineJoin = "round";
+    // Top lane
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(1100), toCanvasY(1800));
+    ctx.lineTo(toCanvasX(1100), toCanvasY(13600));
+    ctx.lineTo(toCanvasX(13200), toCanvasY(13800));
+    ctx.stroke();
+    // Bot lane
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(1800), toCanvasY(1100));
+    ctx.lineTo(toCanvasX(13600), toCanvasY(1100));
+    ctx.lineTo(toCanvasX(13800), toCanvasY(13200));
+    ctx.stroke();
+    // Mid lane
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(1400), toCanvasY(1400));
+    ctx.lineTo(toCanvasX(13600), toCanvasY(13600));
+    ctx.stroke();
+
+    // Base arcs
+    ctx.strokeStyle = "rgba(56, 139, 253, 0.35)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(toCanvasX(400), toCanvasY(400), (3400 / MAP_MAX) * CSS_SIZE, -Math.PI / 2, 0);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(248, 81, 73, 0.35)";
+    ctx.beginPath();
+    ctx.arc(toCanvasX(14600), toCanvasY(14600), (3400 / MAP_MAX) * CSS_SIZE, Math.PI / 2, Math.PI);
+    ctx.stroke();
+    ctx.restore();
+  }}
+
+  function drawObjectiveShape(shape, cx, cy, r, fill, stroke, isDashed) {{
+    ctx.save();
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 2.0;
+    if (isDashed) ctx.setLineDash([3, 2]);
+    ctx.beginPath();
+    if (shape === "diamond") {{
+      // Dragon: winged diamond
+      ctx.moveTo(cx, cy - r);
+      ctx.lineTo(cx + r, cy);
+      ctx.lineTo(cx, cy + r);
+      ctx.lineTo(cx - r, cy);
+      ctx.closePath();
+    }} else if (shape === "crown") {{
+      // Baron: 5-point crown/pentagon
+      for (let i = 0; i < 5; i++) {{
+        const ang = -Math.PI / 2 + (i * 2 * Math.PI) / 5;
+        const px = cx + r * Math.cos(ang);
+        const py = cy + r * Math.sin(ang);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }}
+      ctx.closePath();
+    }} else if (shape === "hex") {{
+      // Void Grubs: hexagon
+      for (let i = 0; i < 6; i++) {{
+        const ang = (i * Math.PI) / 3;
+        const px = cx + r * Math.cos(ang);
+        const py = cy + r * Math.sin(ang);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }}
+      ctx.closePath();
+    }} else if (shape === "shield") {{
+      // Rift Herald: shield / chevron
+      ctx.moveTo(cx - r * 0.85, cy - r * 0.75);
+      ctx.lineTo(cx + r * 0.85, cy - r * 0.75);
+      ctx.lineTo(cx + r * 0.85, cy + r * 0.1);
+      ctx.lineTo(cx, cy + r);
+      ctx.lineTo(cx - r * 0.85, cy + r * 0.1);
+      ctx.closePath();
+    }} else {{
+      // Atakhan: 8-point octagon/star
+      for (let i = 0; i < 8; i++) {{
+        const rad = (i % 2 === 0) ? r : r * 0.62;
+        const ang = -Math.PI / 2 + (i * Math.PI) / 4;
+        const px = cx + rad * Math.cos(ang);
+        const py = cy + rad * Math.sin(ang);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }}
+      ctx.closePath();
+    }}
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }}
+
+  function renderObjectiveMarkers(t) {{
+    const markers = computeObjectiveMarkerStates(t);
+    state.objectiveMarkers = markers;
+    const baronPit = DATA.pits.baron || [5007, 10471];
+    const dragonPit = DATA.pits.dragon || [9866, 4414];
+    const grubPos = DATA.pits.grub || [3550, 11400];
+    const heraldPos = DATA.pits.herald || [6450, 9550];
+    const atakhanPos = DATA.pits.atakhan || [2550, 12450];
+
+    const specs = [
+      {{ key: "dragon", label: "Dragon", pos: dragonPit, pit: dragonPit, shape: "diamond", activeColor: "#f59e0b" }},
+      {{ key: "baron", label: "Baron", pos: baronPit, pit: baronPit, shape: "crown", activeColor: "#a855f7" }},
+      {{ key: "grub", label: "Grubs", pos: grubPos, pit: baronPit, shape: "hex", activeColor: "#10b981" }},
+      {{ key: "herald", label: "Herald", pos: heraldPos, pit: baronPit, shape: "shield", activeColor: "#ec4899" }},
+      {{ key: "atakhan", label: "Atakhan", pos: atakhanPos, pit: atakhanPos, shape: "star", activeColor: "#ef4444" }},
+    ];
+
+    specs.forEach(function(sp) {{
+      const st = markers[sp.key] || {{ state: "not_spawned", timer_text: "--:--" }};
+      const cx = toCanvasX(sp.pos[0]), cy = toCanvasY(sp.pos[1]);
+      const px = toCanvasX(sp.pit[0]), py = toCanvasY(sp.pit[1]);
+
+      if (Math.hypot(cx - px, cy - py) > 4) {{
+        ctx.save();
+        ctx.strokeStyle = "rgba(201, 209, 217, 0.35)";
+        ctx.setLineDash([2, 2]);
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(px, py);
+        ctx.stroke();
+        ctx.restore();
+      }}
+
+      let fill = "#1e293b";
+      let stroke = "#64748b";
+      let textColor = "#c9d1d9";
+      let isDashed = false;
+      if (st.state === "alive") {{
+        fill = sp.activeColor;
+        stroke = "#ffffff";
+        textColor = "#ffdf5d";
+        // Highlight halo
+        ctx.save();
+        ctx.strokeStyle = sp.activeColor;
+        ctx.globalAlpha = 0.45;
+        ctx.lineWidth = 4.0;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 12.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }} else if (st.state === "not_spawned") {{
+        fill = "rgba(15, 23, 42, 0.85)";
+        stroke = "#94a3b8";
+        textColor = "#93c5fd";
+        isDashed = true;
+      }} else {{
+        fill = "rgba(15, 23, 42, 0.75)";
+        stroke = "#475569";
+        textColor = (st.timer_text === "CLEARED") ? "#64748b" : "#cbd5e1";
+      }}
+
+      drawObjectiveShape(sp.shape, cx, cy, 8.5, fill, stroke, isDashed);
+      const badge = sp.label + ": " + st.timer_text;
+      drawStrokedText(badge, cx, cy + 12, textColor, "700 9px sans-serif", "center", "top");
+    }});
+  }}
+
   function renderFrame(forceDom) {{
     const t = state.currentT;
     ctx.clearRect(0, 0, CSS_SIZE, CSS_SIZE);
-    ctx.fillStyle = "#030a10";
-    ctx.fillRect(0, 0, CSS_SIZE, CSS_SIZE);
-
     if (mapLoaded) {{
       ctx.drawImage(mapImg, 0, 0, CSS_SIZE, CSS_SIZE);
     }} else {{
-      ctx.strokeStyle = "#3b7ea1";
-      ctx.lineWidth = 10;
-      ctx.beginPath();
-      ctx.moveTo(toCanvasX(2500), toCanvasY(13500));
-      ctx.lineTo(toCanvasX(13500), toCanvasY(2500));
-      ctx.stroke();
+      drawOriginalRiftMap();
     }}
 
     ctx.strokeStyle = "rgba(255,255,255,0.75)";
     ctx.lineWidth = 1.5;
     ctx.strokeRect(0.75, 0.75, CSS_SIZE - 1.5, CSS_SIZE - 1.5);
 
-    // Pits
-    [["Dragon", DATA.pits.dragon], ["Baron", DATA.pits.baron]].forEach(function(item) {{
-      const name = item[0], pt = item[1];
-      const cx = toCanvasX(pt[0]), cy = toCanvasY(pt[1]);
-      ctx.save();
-      ctx.strokeStyle = "rgba(255,255,255,0.65)";
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.arc(cx, cy, (550 / MAP_MAX) * CSS_SIZE, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-      drawStrokedText(name, cx, cy + 24, "#ffffff", "600 10px sans-serif", "center", "top");
-    }});
-
     drawStrokedText("BLUE base", toCanvasX(650), toCanvasY(650), "#6bb8ff", "700 11px sans-serif", "left", "bottom");
     drawStrokedText("RED base", toCanvasX(MAP_MAX - 650), toCanvasY(MAP_MAX - 650), "#ff7b7b", "700 11px sans-serif", "right", "top");
+
+    // 5 Objective Markers with live timers & original geometric icons
+    renderObjectiveMarkers(t);
 
     // Towers
     for (let i = 0; i < DATA.towers.length; i++) {{
@@ -1506,12 +2372,30 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       ctx.restore();
     }}
 
-    // Players
+    // Determine active macro pattern players at t
+    const activePlayerPatterns = {{}};
+    for (let i = 0; i < annotations.length; i++) {{
+      const a = annotations[i];
+      if (!Array.isArray(a) || a.length < 4) continue;
+      if (t >= Number(a[0]) && t <= Number(a[1])) {{
+        const pidStr = String(a[3]);
+        if (!activePlayerPatterns[pidStr] || Number(a[4] || 0) < Number(activePlayerPatterns[pidStr][4] || 0)) {{
+          activePlayerPatterns[pidStr] = a;
+        }}
+      }}
+    }}
+
+    // Players + live team gold calculation
     const framePlayers = [];
+    let blueGoldSum = 0;
+    let redGoldSum = 0;
     for (let i = 0; i < DATA.players.length; i++) {{
       const p = DATA.players[i];
       const st = interpolatePlayerAt(p.samples, t);
       framePlayers.push({{ player_id: p.player_id, role: p.role, champion: p.champion, side: p.side, state: st }});
+      const nw = (st.net_worth !== undefined ? st.net_worth : st.gold);
+      if (p.side === "blue") blueGoldSum += nw;
+      else if (p.side === "red") redGoldSum += nw;
 
       const wx = Math.max(250, Math.min(MAP_MAX - 250, st.x));
       const wy = Math.max(250, Math.min(MAP_MAX - 250, st.y));
@@ -1521,6 +2405,27 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       const isUnknown = Boolean(st.position_unknown);
       const alpha = isDead ? 0.50 : (isUnknown ? 0.35 : 1.0);
       const dotColor = isDead ? "#7a828e" : (p.side === "blue" ? "#1f77b4" : "#d62728");
+
+      const activePat = activePlayerPatterns[String(p.player_id)];
+      const isFocalHighlight = state.highlightPlayerId && String(p.player_id) === state.highlightPlayerId;
+      if (isFocalHighlight) {{
+        ctx.save();
+        ctx.strokeStyle = "#00f2fe";
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 13.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }}
+      if (activePat) {{
+        ctx.save();
+        ctx.strokeStyle = "#ffdf5d";
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 11.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }}
 
       ctx.save();
       ctx.globalAlpha = alpha;
@@ -1563,9 +2468,20 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       ctx.save();
       ctx.globalAlpha = Math.max(alpha, 0.65);
       drawStrokedText(label, lx, ly, "#ffffff", "700 9.5px sans-serif", "center", baseline);
+      if (activePat) {{
+        const pMeta = patternMeta(activePat[2]);
+        const tagY = nearTop ? (ly + 11) : (ly - 11);
+        drawStrokedText("[" + pMeta.title + "]", lx, tagY, "#ffdf5d", "700 8.5px sans-serif", "center", baseline);
+      }} else if (isFocalHighlight) {{
+        const tagY = nearTop ? (ly + 11) : (ly - 11);
+        drawStrokedText("[\u2605 FOCAL: " + p.player_name + "]", lx, tagY, "#00f2fe", "700 9px sans-serif", "center", baseline);
+      }}
       ctx.restore();
     }}
     state.lastFramePlayers = framePlayers;
+    state.currentBlueGold = blueGoldSum;
+    state.currentRedGold = redGoldSum;
+    state.currentGoldDiff = blueGoldSum - redGoldSum;
 
     // Kill markers within +/-15 s
     for (let i = 0; i < DATA.kills.length; i++) {{
@@ -1600,6 +2516,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 
     const nowMs = performance.now();
     renderWpChart(t);
+    renderGoldChart(t);
     if (forceDom || (nowMs - state.lastDomUpdateTs >= 90)) {{
       state.lastDomUpdateTs = nowMs;
       scrubber.value = String(t.toFixed(2));
@@ -1607,9 +2524,32 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       timeDisplay.textContent = fmtTime(t) + " (" + t.toFixed(1) + "s) | " + modeStr;
       deepLinkCode.textContent = "?game_id=" + DATA.game_id + "&t=" + Math.round(t);
       if (state.currentWpBlue !== null) {{
-        wpCurrentVal.textContent = (state.currentWpBlue * 100).toFixed(1) + "%";
+        const bWp = (state.currentWpBlue * 100).toFixed(1);
+        const rWp = ((1.0 - state.currentWpBlue) * 100).toFixed(1);
+        wpCurrentVal.textContent = "Blue " + bWp + "% | Red " + rWp + "%";
       }} else {{
         wpCurrentVal.textContent = "n/a";
+      }}
+
+      // Update live Team Gold Difference side-panel card and chart header
+      const gDiff = state.currentGoldDiff;
+      const gText = fmtSignedGold(gDiff);
+      const gColor = gDiff > 0 ? "#6bb8ff" : (gDiff < 0 ? "#ff7b7b" : "#c9d1d9");
+      teamGoldDiffVal.textContent = gText;
+      teamGoldDiffVal.style.color = gColor;
+      goldChartCurrentVal.textContent = gText;
+      goldChartCurrentVal.style.color = gColor;
+      teamGoldTotals.textContent =
+        "Blue " + (state.currentBlueGold / 1000.0).toFixed(1) + "k | Red " + (state.currentRedGold / 1000.0).toFixed(1) + "k";
+      if (gDiff > 0) {{
+        teamGoldLeaderPill.className = "side-pill side-blue";
+        teamGoldLeaderPill.textContent = "BLUE LEAD";
+      }} else if (gDiff < 0) {{
+        teamGoldLeaderPill.className = "side-pill side-red";
+        teamGoldLeaderPill.textContent = "RED LEAD";
+      }} else {{
+        teamGoldLeaderPill.className = "side-pill";
+        teamGoldLeaderPill.textContent = "EVEN";
       }}
 
       // Update Objectives table in-place
@@ -1634,9 +2574,13 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
           recent.push(fmtTime(e.t) + " " + e.id + " (" + (e.side || "?") + ")");
         }}
       }}
+      const mk = state.objectiveMarkers;
       objTimers.innerHTML =
-        "<div><b>Dragon:</b> " + nextSpawnStatus("dragon", t) + "</div>" +
-        "<div><b>Baron:</b> " + nextSpawnStatus("baron", t) + "</div>" +
+        "<div><b>Dragon:</b> " + (mk.dragon ? mk.dragon.timer_text : "--") +
+        " | <b>Baron:</b> " + (mk.baron ? mk.baron.timer_text : "--") + "</div>" +
+        "<div><b>Grubs:</b> " + (mk.grub ? mk.grub.timer_text : "--") +
+        " | <b>Herald:</b> " + (mk.herald ? mk.herald.timer_text : "--") +
+        " | <b>Atakhan:</b> " + (mk.atakhan ? mk.atakhan.timer_text : "--") + "</div>" +
         "<div><b>Recent (60 s):</b> " + (recent.length ? recent.join(", ") : "none") + "</div>";
 
       // Update Players table in-place
@@ -1709,7 +2653,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 
   wpCanvas.addEventListener("click", function(ev) {{
     const rect = wpCanvas.getBoundingClientRect();
-    const padL = 32, padR = 10;
+    const padL = 36, padR = 12;
     const plotW = Math.max(1, rect.width - padL - padR);
     const clickX = ev.clientX - rect.left;
     const spanT = Math.max(1.0, DATA.max_t - DATA.min_t);
@@ -1737,6 +2681,31 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     renderFrame(true);
   }});
 
+  goldCanvas.addEventListener("click", function(ev) {{
+    const rect = goldCanvas.getBoundingClientRect();
+    const padL = 42, padR = 12;
+    const plotW = Math.max(1, rect.width - padL - padR);
+    const clickX = ev.clientX - rect.left;
+    state.selectedAnnotation = null;
+    const relX = Math.max(0, Math.min(1, (clickX - padL) / plotW));
+    state.currentT = DATA.min_t + relX * (DATA.max_t - DATA.min_t);
+    renderFrame(true);
+  }});
+  window.__scrubGoldChartAtFraction = function(frac) {{
+    const r = Math.max(0.0, Math.min(1.0, Number(frac) || 0.0));
+    state.selectedAnnotation = null;
+    state.currentT = DATA.min_t + r * (DATA.max_t - DATA.min_t);
+    renderFrame(true);
+    return state.currentT;
+  }};
+  window.__scrubWpChartAtFraction = function(frac) {{
+    const r = Math.max(0.0, Math.min(1.0, Number(frac) || 0.0));
+    state.selectedAnnotation = null;
+    state.currentT = DATA.min_t + r * (DATA.max_t - DATA.min_t);
+    renderFrame(true);
+    return state.currentT;
+  }};
+
   function tick(ts) {{
     state.frameCount++;
     if (state.isPlaying) {{
@@ -1744,7 +2713,9 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
         const dtSec = Math.min(0.1, (ts - state.lastRafTs) / 1000.0);
         if (dtSec > 0) state.fps = Math.round(1.0 / dtSec);
         state.currentT += dtSec * state.speed;
-        if (state.currentT >= DATA.max_t) {{
+        if (state.clipWindow && state.currentT >= state.clipWindow[1]) {{
+          state.currentT = state.clipWindow[0];
+        }} else if (state.currentT >= DATA.max_t) {{
           state.currentT = DATA.max_t;
           setPlaying(false);
         }}
@@ -1757,6 +2728,12 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   window.__replayTick = tick;
 
   renderFrame(true);
+  try {{
+    if (window.frameElement) {{
+      const h = Math.max(1180, document.body.scrollHeight + 24);
+      window.frameElement.style.height = h + "px";
+    }}
+  }} catch (e) {{}}
   requestAnimationFrame(tick);
 }})();
 </script>
@@ -1771,6 +2748,25 @@ def main() -> None:
 
     st.set_page_config(page_title="LoL replay viewer", layout="wide")
     st.title("LoL replay viewer")
+
+    from src.label_agreement import detect_network_urls
+    net_urls = detect_network_urls(port=8501)
+    st.sidebar.caption(f"Network URL: `{net_urls['network_url']}` | Tailscale: `{net_urls['tailscale_url']}`")
+    page_mode = st.sidebar.radio(
+        "View",
+        options=["Replay Viewer", "Labelling & Rule Review"],
+        index=0,
+        key="app_page_mode",
+    )
+    if page_mode == "Labelling & Rule Review":
+        import importlib
+        import app.labelling as _labelling_mod
+        import src.label_agreement as _label_agreement_mod
+
+        importlib.reload(_label_agreement_mod)
+        importlib.reload(_labelling_mod)
+        _labelling_mod.render_labelling_page()
+        return
 
     @st.cache_data(show_spinner=False)
     def _games() -> list[dict]:
@@ -1792,7 +2788,11 @@ def main() -> None:
         return
     by_id = {g["game_id"]: g for g in games}
 
-    if "initialised" not in st.session_state:
+    if (
+        "initialised" not in st.session_state
+        or "game_choice" not in st.session_state
+        or st.session_state.get("game_choice") not in by_id
+    ):
         gid0, _ = resolve_deep_link(st.query_params, games, [])
         g0 = by_id[gid0]
         tb = _get_tables(g0["series_id"], gid0)
@@ -1845,7 +2845,7 @@ def main() -> None:
 
     payload = build_replay_payload(raw_states, events, objectives, game, initial_t=initial_t)
     html_component = build_replay_component_html(payload)
-    components.html(html_component, height=760, scrolling=False)
+    components.html(html_component, height=1260, scrolling=False)
 
     st.subheader("Kill log")
     q = st.text_input("Filter kill log (player / champion / MM:SS)", key="kill_filter").strip().lower()

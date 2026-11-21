@@ -356,6 +356,13 @@ def build_series_window_features(
     for k, v in spatial.items():
         df[k] = v
 
+    # Count alive players within 3,000 units of the Baron pit per side
+    in_baron_3000 = df["alive"].to_numpy(dtype=bool) & (df["dist_baron_pit"].to_numpy(dtype=float) <= 3000.0)
+    blue_b3000 = pd.Series(is_blue & in_baron_3000, index=df.index).groupby([df["game_id"], df["t_start"]], sort=False).transform("sum").to_numpy(dtype=float)
+    red_b3000 = pd.Series((~is_blue) & in_baron_3000, index=df.index).groupby([df["game_id"], df["t_start"]], sort=False).transform("sum").to_numpy(dtype=float)
+    df["allies_near_baron_3000"] = np.where(is_blue, blue_b3000, red_b3000)
+    df["enemies_near_baron_3000"] = np.where(is_blue, red_b3000, blue_b3000)
+
     # Objective timers & team context oriented to the player's side
     df["time_to_next_objective"] = np.minimum(
         df["next_dragon_timer"].to_numpy(dtype=float),
