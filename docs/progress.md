@@ -493,3 +493,15 @@ Running log of tasks from `docs/PLAN.md` in execution order.
     | Max | +70.7576 | +72.9437 | +74.1725 |
   - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_windows.py tests/test_window_features.py -q` → `4 passed in 1.10s`.
 - **Unverified / notes:** None.
+
+### Step F.2 (Task 4.5) — Rerun heatmap differences with the new positional WP values (`src/heatmaps.py`)
+- **Status:** pass
+- **Files changed:** `src/heatmaps.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/heatmaps/{player_heatmaps.parquet,top_heatmap_cells.csv,heatmap_report.md,plots/*.png}` (git-ignored)
+- **Acceptance check & output:**
+  - Small 3-game test (`.\.venv\Scripts\python.exe -m src.heatmaps --series 2754338`): `1,583` player-phase-cell rows across 10 players and 3 phases (`0–14`, `14–25`, `25+ min`), `388` over-occupied on-map cells with replay links.
+  - Full run across all `1,737` games (`282` players):
+    - `player_heatmaps.parquet`: `119,601` `(player_id, role, game_phase, gx, gy)` cells with `mean_value_pts` (15 s), `mean_value_60s_pts` (60 s), and `mean_value_obj_pts` (until objective).
+    - `top_heatmap_cells.csv`: `16,188` over-occupied on-map cells (`freq_diff > +0.2%`, `n >= 3`) and 5 regenerated Cloud9 Kia player plots (`heatmap_thanatos_top.png`, `heatmap_blaber_jg.png`, `heatmap_loki_mid.png`, `heatmap_zven_bot.png`, `heatmap_vulcan_sup.png`).
+    - Updated Cloud9 Kia highlights: **Thanatos** (`top`, `25+ min`, cell `(8, 11)` `enemy_jungle`, `n=11`, `+0.20%` vs role, mean value `-1.32` WP pts, `?game_id=126b5338-897f-4354-9327-4ccc7d66a1c0&t=1845&series_id=2825044`); **Blaber** (`jg`, `25+ min`, cell `(3, 5)` `own_jungle`, `n=39`, `+0.29%` vs role, mean value `-1.14` WP pts, `?game_id=51b64172-f59e-43c7-a81c-7ac587d72db7&t=1980&series_id=2911111`); **Loki** (`mid`, `25+ min`, cell `(7, 4)` `own_jungle`, `n=17`, `+0.31%` vs role, mean value `-2.70` WP pts, `?game_id=cc5c8d74-36cb-4230-b8b3-b48a65ea2fa6&t=2475&series_id=3000372`); **Zven** (`bot`, `25+ min`, cell `(10, 4)` `dragon_pit`, `n=29`, `+0.41%` vs role, mean value `-2.63` WP pts, `?game_id=aeb25ea8-4b5f-44c9-a7e7-bfd4e9465d7c&t=1695&series_id=2796222`); **Vulcan** (`sup`, `25+ min`, cell `(11, 11)` `mid_lane`, `n=23`, `+0.25%` vs role, mean value `-2.15` WP pts, `?game_id=8f37f37d-3c94-4efa-9321-b3f6a6d2ad6a&t=1965&series_id=2885344`).
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_heatmaps.py -q` → `3 passed in 0.87s`.
+- **Unverified / notes:** None.

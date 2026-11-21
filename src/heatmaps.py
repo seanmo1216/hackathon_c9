@@ -63,16 +63,21 @@ def compute_player_heatmaps(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Compute per-player vs role-average heatmap cells by phase and attach replay deep links."""
     mask = wf_df["alive"].astype(bool) & (~wf_df["position_unknown"].astype(bool))
-    df = wf_df.loc[
-        mask,
-        [
-            "game_id", "series_id", "t_start", "player_id", "player_name",
-            "team_id", "side", "role", "game_phase", "x", "y",
-            "map_zone", "value", "value_pts",
-        ],
-    ].copy()
+    base_cols = [
+        "game_id", "series_id", "t_start", "player_id", "player_name",
+        "team_id", "side", "role", "game_phase", "x", "y",
+        "map_zone", "value", "value_pts",
+    ]
+    for extra in ("value_60s_pts", "value_obj_pts"):
+        if extra in wf_df.columns:
+            base_cols.append(extra)
+    df = wf_df.loc[mask, base_cols].copy()
     if df.empty:
         return pd.DataFrame(), pd.DataFrame()
+    if "value_60s_pts" not in df.columns:
+        df["value_60s_pts"] = df["value_pts"]
+    if "value_obj_pts" not in df.columns:
+        df["value_obj_pts"] = df["value_pts"]
     df["player_name"] = df["player_name"].astype(str).str.strip()
 
     x = df["x"].to_numpy(dtype=float)
@@ -140,6 +145,8 @@ def compute_player_heatmaps(
             player_cell_windows=("value", "size"),
             mean_value=("value", "mean"),
             mean_value_pts=("value_pts", "mean"),
+            mean_value_60s_pts=("value_60s_pts", "mean"),
+            mean_value_obj_pts=("value_obj_pts", "mean"),
             sd_value_pts=("value_pts", "std"),
             cell_x_center=("cell_x_center", "first"),
             cell_y_center=("cell_y_center", "first"),
@@ -350,6 +357,7 @@ def run_all(
         "game_id", "series_id", "t_start", "player_id", "player_name",
         "team_id", "side", "role", "game_phase", "x", "y",
         "alive", "position_unknown", "map_zone", "value", "value_pts",
+        "value_60s_pts", "value_obj_pts",
     ]
     wf_df = pd.read_parquet(wf_file, columns=cols)
     if series_ids is not None:
