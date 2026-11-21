@@ -366,3 +366,15 @@ Running log of tasks from `docs/PLAN.md` in execution order.
     - Percentiles of `|WP(t+3) - WP(t)|` (WP pts): `p50 = 0.0000`, `p75 = 1.0727`, `p90 = 4.1650`, `p95 = 6.5584`, `p99 = 14.4764`, `max = 57.5567`.
   - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_windows.py -q` → `2 passed in 0.45s`.
 - **Unverified / notes:** Per-instance 15 s window SD is `5.50` WP pts (smaller than the `8` WP pts initial rule-of-thumb in `AGENTS.md §5`).
+
+### Task 4.2 — Window features and `docs/features.md` (`src/window_features.py`)
+- **Status:** pass
+- **Files changed:** `src/window_features.py`, `docs/features.md`, `tests/test_window_features.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/window_features.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Small 3-game test (`.\.venv\Scripts\python.exe -m src.window_features --series 2754338`): `3,880` rows across 3 games, `86` columns, zero NaNs in required spatial/timing/cooldown features.
+  - Full run across all `1,737` games (`744` series): wrote `artifacts/window_features.parquet` (`2,267,440` rows, `86` columns).
+  - Zone distribution (`2,267,440` windows): `mid_lane = 482,316`, `bot_lane = 375,384`, `own_jungle = 335,180`, `top_lane = 318,014`, `river = 267,154`, `own_base = 177,774`, `dragon_pit = 109,455`, `baron_pit = 104,263`, `enemy_jungle = 84,807`, `enemy_base = 13,093`.
+  - Phase distribution: `early_0_14 = 954,900`, `mid_14_25 = 761,610`, `late_25_plus = 550,930`.
+  - Documented all columns and causal definitions in `docs/features.md`.
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_window_features.py -q` → `2 passed in 0.93s`.
+- **Unverified / notes:** None.
