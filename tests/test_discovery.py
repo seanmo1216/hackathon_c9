@@ -2,9 +2,12 @@ import json
 import pandas as pd
 import pytest
 
+from collections import Counter
+
 from src.discovery import (
     DISCOVERY_REPORT_PATH,
     METRICS_JSON_PATH,
+    PATTERN_WINDOWS_PATH,
     PATTERNS_JSON_PATH,
     ROOT_DISCOVERY_REPORT_PATH,
     SHAP_CSV_PATH,
@@ -53,6 +56,7 @@ def test_full_discovery_artifacts():
         DISCOVERY_REPORT_PATH,
         ROOT_DISCOVERY_REPORT_PATH,
         PATTERNS_JSON_PATH,
+        PATTERN_WINDOWS_PATH,
         SHAP_CSV_PATH,
         SHAP_PLOT_PATH,
         METRICS_JSON_PATH,
@@ -61,10 +65,27 @@ def test_full_discovery_artifacts():
 
     patterns = json.loads(PATTERNS_JSON_PATH.read_text(encoding="utf-8"))
     assert len(patterns) >= 10
+    game_pattern_counts: Counter[str] = Counter()
     for pat in patterns:
         assert pat["n_windows"] > 0
-        assert len(pat["examples"]) >= 3
+        for k in (
+            "mean_value_15s_pts",
+            "mean_value_60s_pts",
+            "mean_value_obj_pts",
+            "old_mean_value_15s_pts",
+            "old_mean_value_60s_pts",
+            "old_mean_value_obj_pts",
+        ):
+            assert k in pat, k
+        assert len(pat["examples"]) == 3
+        pat_games = {ex["game_id"] for ex in pat["examples"]}
+        assert len(pat_games) == 3, f"{pat['pattern_id']} examples not from 3 different games: {pat_games}"
+        for g in pat_games:
+            game_pattern_counts[g] += 1
         for ex in pat["examples"]:
             assert ex["replay_link"].startswith("?game_id=")
+    assert max(game_pattern_counts.values()) <= 2, f"Game used in >2 patterns: {game_pattern_counts.most_common(5)}"
     report = DISCOVERY_REPORT_PATH.read_text(encoding="utf-8")
     assert report.count("?game_id=") >= 30
+    assert "P05_sidelane_overextension_outnumbered" in report
+    assert "P08_high_team_spread_near_baron_late" in report

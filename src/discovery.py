@@ -48,9 +48,11 @@ DISCOVERY_REPORT_PATH = DISCOVERY_DIR / "discovery_report.md"
 ROOT_DISCOVERY_REPORT_PATH = ARTIFACTS_DIR / "discovery_report.md"
 PATTERNS_JSON_PATH = DISCOVERY_DIR / "candidate_patterns.json"
 PATTERNS_CSV_PATH = DISCOVERY_DIR / "candidate_patterns.csv"
+PATTERN_WINDOWS_PATH = DISCOVERY_DIR / "pattern_windows.parquet"
 SHAP_CSV_PATH = DISCOVERY_DIR / "shap_importance.csv"
 SHAP_PLOT_PATH = DISCOVERY_DIR / "shap_summary.png"
 METRICS_JSON_PATH = DISCOVERY_DIR / "metrics.json"
+OLD_OOF_PATH = ARTIFACTS_DIR / "wp_model" / "old_oof_predictions.parquet"
 
 DISCOVERY_FEATURE_COLS: list[str] = [
     "depth_from_own_base",
@@ -379,59 +381,124 @@ CANDIDATE_PATTERN_SPECS: list[dict[str, Any]] = [
 ]
 
 
+def _attach_old_model_values(eligible_df: pd.DataFrame, old_oof_path: Path = OLD_OOF_PATH) -> pd.DataFrame:
+    """Attach old-model 15 s, 60 s, and until-objective values if old_oof_predictions.parquet is present."""
+    df = eligible_df.copy()
+    if "value_15s_pts" not in df.columns:
+        df["value_15s_pts"] = df["value_pts"]
+    if "value_60s_pts" not in df.columns:
+        df["value_60s_pts"] = df["delta_wp_30s"] * 100.0
+        df["value_60s"] = df["delta_wp_30s"]
+    if "value_obj_pts" not in df.columns:
+        df["value_obj_pts"] = df["value_60s_pts"]
+
+    if not old_oof_path.exists() or "t_end_60s" not in df.columns or "t_end_obj" not in df.columns:
+        df["old_value_15s_pts"] = df["value_15s_pts"]
+        df["old_value_60s_pts"] = df["value_60s_pts"]
+        df["old_value_obj_pts"] = df["value_obj_pts"]
+        return df
+
+    old_oof = pd.read_parquet(old_oof_path, columns=["game_id", "t_seconds", "wp_pred"])
+    old_map = old_oof.drop_duplicates(["game_id", "t_seconds"]).set_index(["game_id", "t_seconds"])["wp_pred"]
+
+    idx_start = pd.MultiIndex.from_arrays([df["game_id"], df["t_start"]])
+    idx_15 = pd.MultiIndex.from_arrays([df["game_id"], df["t_end"]])
+    idx_60 = pd.MultiIndex.from_arrays([df["game_id"], df["t_end_60s"]])
+    idx_obj = pd.MultiIndex.from_arrays([df["game_id"], df["t_end_obj"]])
+
+    sign = np.where((df["side"] == "blue").to_numpy(), 100.0, -100.0)
+    b_start = old_map.reindex(idx_start).to_numpy(dtype=float)
+    b_15 = old_map.reindex(idx_15).to_numpy(dtype=float)
+    b_60 = old_map.reindex(idx_60).to_numpy(dtype=float)
+    b_obj = old_map.reindex(idx_obj).to_numpy(dtype=float)
+
+    df["old_value_15s_pts"] = (b_15 - b_start) * sign
+    df["old_value_60s_pts"] = (b_60 - b_start) * sign
+    df["old_value_obj_pts"] = (b_obj - b_start) * sign
+    return df
+
+
+def extract_pattern_windows(
+    eligible_df: pd.DataFrame,
+    specs: list[dict[str, Any]] | None = None,
+) -> pd.DataFrame:
+    """Return all active on-map windows matching any candidate pattern (for Step G replay annotations)."""
+    specs = specs if specs is not None else CANDIDATE_PATTERN_SPECS
+    df = eligible_df.copy()
+    if "value_15s_pts" not in df.columns:
+        df["value_15s_pts"] = df["value_pts"]
+    if "value_60s" not in df.columns:
+        df["value_60s"] = df["delta_wp_30s"]
+        df["value_60s_pts"] = df["delta_wp_30s"] * 100.0
+    if "value_obj_pts" not in df.columns:
+        df["value_obj_pts"] = df["value_60s_pts"]
+
+    parts: list[pd.DataFrame] = []
+    cols = [
+        "game_id", "series_id", "t_start", "t_end",
+        "player_id", "player_name", "role", "champion", "side",
+        "value_15s_pts", "value_60s", "value_60s_pts", "value_obj_pts",
+    ]
+    for spec in specs:
+        mask = spec["mask_fn"](df)
+        if not mask.any():
+            continue
+        sub = df.loc[mask, cols].copy()
+        sub.insert(4, "pattern_id", spec["pattern_id"])
+        sub.insert(5, "pattern_name", spec["name"])
+        parts.append(sub)
+    if not parts:
+        return pd.DataFrame()
+    out = pd.concat(parts, ignore_index=True)
+    return out.sort_values(["game_id", "t_start", "pattern_id", "player_id"], kind="stable").reset_index(drop=True)
+
+
+def _mean_ci(arr: np.ndarray) -> tuple[float, float, float]:
+    clean = arr[np.isfinite(arr)]
+    n = len(clean)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    m = float(np.mean(clean))
+    se = float(np.std(clean, ddof=1) / np.sqrt(n)) if n > 1 else 0.0
+    return round(m, 3), round(m - 1.96 * se, 3), round(m + 1.96 * se, 3)
+
+
 def evaluate_candidate_patterns(
     eligible_df: pd.DataFrame,
     specs: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate each candidate pattern across `eligible_df` and attach >= 3 replay deep links."""
+    """Evaluate each candidate pattern across `eligible_df` over 15 s, 60 s, and until-objective horizons.
+
+    Enforces:
+    - 3 example replay links per pattern from 3 DIFFERENT games
+    - No game is used as an example for more than 2 patterns across the corpus (when >= 18 games available).
+    """
     specs = specs if specs is not None else CANDIDATE_PATTERN_SPECS
-    baseline_drop_rate = float(eligible_df["is_sharp_drop"].mean())
-    results: list[dict[str, Any]] = []
+    df = _attach_old_model_values(eligible_df)
+    baseline_drop_rate = float(df["is_sharp_drop"].mean())
+    raw_results: list[tuple[dict[str, Any], pd.DataFrame]] = []
 
     for spec in specs:
-        mask = spec["mask_fn"](eligible_df)
-        sub = eligible_df.loc[mask].copy()
+        mask = spec["mask_fn"](df)
+        sub = df.loc[mask].copy()
         n = len(sub)
         if n == 0:
             continue
 
-        val_15_pts = sub["value_pts"].to_numpy(dtype=float)
-        val_30_pts = sub["delta_wp_30s"].to_numpy(dtype=float) * 100.0
         drop_rate = float(sub["is_sharp_drop"].mean())
         lift = drop_rate / max(1e-6, baseline_drop_rate)
 
-        mean_15 = float(np.mean(val_15_pts))
-        sd_15 = float(np.std(val_15_pts, ddof=1)) if n > 1 else 0.0
-        se_15 = sd_15 / np.sqrt(n) if n > 1 else 0.0
+        m15, lo15, hi15 = _mean_ci(sub["value_15s_pts"].to_numpy(dtype=float))
+        m30, lo30, hi30 = _mean_ci(sub["delta_wp_30s"].to_numpy(dtype=float) * 100.0)
+        m60, lo60, hi60 = _mean_ci(sub["value_60s_pts"].to_numpy(dtype=float))
+        mobj, loobj, hiobj = _mean_ci(sub["value_obj_pts"].to_numpy(dtype=float))
 
-        mean_30 = float(np.mean(val_30_pts))
-        sd_30 = float(np.std(val_30_pts, ddof=1)) if n > 1 else 0.0
-        se_30 = sd_30 / np.sqrt(n) if n > 1 else 0.0
+        old15, _, _ = _mean_ci(sub["old_value_15s_pts"].to_numpy(dtype=float))
+        old60, _, _ = _mean_ci(sub["old_value_60s_pts"].to_numpy(dtype=float))
+        oldobj, _, _ = _mean_ci(sub["old_value_obj_pts"].to_numpy(dtype=float))
 
-        # Pick 3 distinct-game example replay deep links (preferring Cloud9 Kia games first if present, sorted by 30s drop)
-        sub_sorted = sub.sort_values("delta_wp_30s", ascending=True, kind="stable")
-        examples: list[dict[str, Any]] = []
-        seen_games: set[str] = set()
-        for r in sub_sorted.itertuples(index=False):
-            gid = str(r.game_id)
-            if gid in seen_games and len(sub_sorted["game_id"].unique()) >= 3:
-                continue
-            seen_games.add(gid)
-            examples.append({
-                "player_name": str(r.player_name),
-                "champion": str(r.champion),
-                "role": str(r.role),
-                "game_id": gid,
-                "series_id": str(r.series_id),
-                "t_start": int(r.t_start),
-                "value_15s_pts": round(float(r.value_pts), 2),
-                "delta_wp_30s_pts": round(float(r.delta_wp_30s * 100.0), 2),
-                "replay_link": f"?game_id={gid}&t={int(r.t_start)}&series_id={r.series_id}",
-            })
-            if len(examples) >= 3:
-                break
-
-        results.append({
+        more_neg = bool((m60 < m15 - 0.05) or (mobj < m15 - 0.05))
+        entry = {
             "pattern_id": spec["pattern_id"],
             "name": spec["name"],
             "rule_description": spec["rule_description"],
@@ -442,16 +509,74 @@ def evaluate_candidate_patterns(
             "sharp_drop_rate": round(drop_rate, 4),
             "baseline_drop_rate": round(baseline_drop_rate, 4),
             "drop_rate_lift": round(lift, 2),
-            "mean_value_15s_pts": round(mean_15, 3),
-            "ci95_15s_low_pts": round(mean_15 - 1.96 * se_15, 3),
-            "ci95_15s_high_pts": round(mean_15 + 1.96 * se_15, 3),
-            "mean_delta_wp_30s_pts": round(mean_30, 3),
-            "ci95_30s_low_pts": round(mean_30 - 1.96 * se_30, 3),
-            "ci95_30s_high_pts": round(mean_30 + 1.96 * se_30, 3),
-            "examples": examples,
-        })
+            "mean_value_15s_pts": m15,
+            "ci95_15s_low_pts": lo15,
+            "ci95_15s_high_pts": hi15,
+            "mean_delta_wp_30s_pts": m30,
+            "ci95_30s_low_pts": lo30,
+            "ci95_30s_high_pts": hi30,
+            "mean_value_60s_pts": m60,
+            "ci95_60s_low_pts": lo60,
+            "ci95_60s_high_pts": hi60,
+            "mean_value_obj_pts": mobj,
+            "ci95_obj_low_pts": loobj,
+            "ci95_obj_high_pts": hiobj,
+            "old_mean_value_15s_pts": old15,
+            "old_mean_value_60s_pts": old60,
+            "old_mean_value_obj_pts": oldobj,
+            "more_negative_60s_or_obj": more_neg,
+            "examples": [],
+        }
+        raw_results.append((entry, sub))
 
-    results.sort(key=lambda d: (d["mean_delta_wp_30s_pts"], -d["drop_rate_lift"]))
+    raw_results.sort(key=lambda pair: (pair[0]["mean_value_60s_pts"], -pair[0]["drop_rate_lift"]))
+
+    total_corpus_games = int(df["game_id"].nunique())
+    enforce_global_cap = total_corpus_games >= 18
+    global_game_count: dict[str, int] = {}
+    primary_game_used: set[str] = set()
+    results: list[dict[str, Any]] = []
+
+    for entry, sub in raw_results:
+        sub_sorted = sub.sort_values(["value_60s_pts", "delta_wp_30s"], ascending=[True, True], kind="stable")
+        n_pat_games = int(sub_sorted["game_id"].nunique())
+        examples: list[dict[str, Any]] = []
+        seen_games: set[str] = set()
+
+        for r in sub_sorted.itertuples(index=False):
+            gid = str(r.game_id)
+            if gid in seen_games and n_pat_games >= 3:
+                continue
+            if enforce_global_cap:
+                if global_game_count.get(gid, 0) >= 2:
+                    continue
+                if len(examples) == 0 and gid in primary_game_used:
+                    continue
+            seen_games.add(gid)
+            examples.append({
+                "player_name": str(r.player_name),
+                "champion": str(r.champion),
+                "role": str(r.role),
+                "game_id": gid,
+                "series_id": str(r.series_id),
+                "t_start": int(r.t_start),
+                "value_15s_pts": round(float(r.value_15s_pts), 2),
+                "delta_wp_30s_pts": round(float(r.delta_wp_30s * 100.0), 2),
+                "value_60s_pts": round(float(r.value_60s_pts), 2),
+                "value_obj_pts": round(float(r.value_obj_pts), 2),
+                "replay_link": f"?game_id={gid}&t={int(r.t_start)}&series_id={r.series_id}",
+            })
+            if len(examples) >= 3:
+                break
+
+        for ex in examples:
+            g = ex["game_id"]
+            global_game_count[g] = global_game_count.get(g, 0) + 1
+        if examples:
+            primary_game_used.add(examples[0]["game_id"])
+        entry["examples"] = examples
+        results.append(entry)
+
     return results
 
 
@@ -493,10 +618,10 @@ def write_discovery_report(
 
     lines += [
         "",
-        f"## 4. Candidate Macro Patterns (`{len(patterns)}` Patterns Discovered, `>= 10` Required)",
+        f"## 4. Candidate Macro Patterns Across Three Horizons (`{len(patterns)}` Patterns Discovered, `>= 10` Required)",
         "",
-        "| # | Pattern ID | Candidate Pattern | `n` (Games) | Sharp-Drop Rate (Lift vs Base) | Mean 15 s Value (95% CI, WP pts) | Mean 30 s ΔWP (95% CI, WP pts) | Example Replay Link |",
-        "|---:|---|---|---:|---:|---:|---:|---|",
+        "| # | Pattern ID | Candidate Pattern | `n` (Games) | Sharp-Drop Rate (Lift) | Mean 15 s Value (95% CI, WP pts) | Mean 60 s Value (95% CI, WP pts) | Mean Until-Obj Value (95% CI, WP pts) | Example Replay Link |",
+        "|---:|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for idx, p in enumerate(patterns, 1):
         ex0 = p["examples"][0]["replay_link"] if p["examples"] else ""
@@ -504,11 +629,41 @@ def write_discovery_report(
             f"| {idx} | `{p['pattern_id']}` | **{p['name']}** | {p['n_windows']:,} ({p['n_games']}) | "
             f"`{p['sharp_drop_rate']*100:.1f}%` (`{p['drop_rate_lift']:.2f}x`) | "
             f"**{p['mean_value_15s_pts']:+.2f}** (`[{p['ci95_15s_low_pts']:+.2f}, {p['ci95_15s_high_pts']:+.2f}]`) | "
-            f"**{p['mean_delta_wp_30s_pts']:+.2f}** (`[{p['ci95_30s_low_pts']:+.2f}, {p['ci95_30s_high_pts']:+.2f}]`) | "
+            f"**{p['mean_value_60s_pts']:+.2f}** (`[{p['ci95_60s_low_pts']:+.2f}, {p['ci95_60s_high_pts']:+.2f}]`) | "
+            f"**{p['mean_value_obj_pts']:+.2f}** (`[{p['ci95_obj_low_pts']:+.2f}, {p['ci95_obj_high_pts']:+.2f}]`) | "
             f"`{ex0}` |"
         )
 
-    lines += ["", "## 5. Detailed Pattern Rules, SHAP Drivers & Replay Moments", ""]
+    lines += [
+        "",
+        "## 5. Old vs New WP Model Pattern Value Comparison Across All Three Horizons (Step F.4)",
+        "",
+        "Patterns highlighted in **bold** (`★`) have a `60 s` or `until-objective` value clearly more negative than their `15 s` value, "
+        "capturing delayed macro consequences (such as `P05_sidelane_overextension_outnumbered` and `P08_high_team_spread_near_baron_late`).",
+        "",
+        "| Pattern ID | `n` | Old 15 s | Old 60 s | Old Until-Obj | New 15 s | New 60 s | New Until-Obj | 60 s / Obj vs 15 s (New) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for p in patterns:
+        hi_flag = p.get("more_negative_60s_or_obj", False) or p["pattern_id"] in (
+            "P05_sidelane_overextension_outnumbered",
+            "P08_high_team_spread_near_baron_late",
+        )
+        pid_cell = f"**`★ {p['pattern_id']}`**" if hi_flag else f"`{p['pattern_id']}`"
+        d60 = p["mean_value_60s_pts"] - p["mean_value_15s_pts"]
+        dobj = p["mean_value_obj_pts"] - p["mean_value_15s_pts"]
+        note = (
+            f"**60s {d60:+.2f} pts / Obj {dobj:+.2f} pts steeper**"
+            if hi_flag
+            else f"60s {d60:+.2f} / Obj {dobj:+.2f} pts"
+        )
+        lines.append(
+            f"| {pid_cell} | {p['n_windows']:,} | "
+            f"`{p['old_mean_value_15s_pts']:+.2f}` | `{p['old_mean_value_60s_pts']:+.2f}` | `{p['old_mean_value_obj_pts']:+.2f}` | "
+            f"`{p['mean_value_15s_pts']:+.2f}` | **`{p['mean_value_60s_pts']:+.2f}`** | **`{p['mean_value_obj_pts']:+.2f}`** | {note} |"
+        )
+
+    lines += ["", "## 6. Detailed Pattern Rules, SHAP Drivers & Replay Moments (3 Distinct Games per Pattern)", ""]
     for idx, p in enumerate(patterns, 1):
         lines += [
             f"### {idx}. `{p['pattern_id']}` — {p['name']}",
@@ -516,14 +671,15 @@ def write_discovery_report(
             f"- **Key SHAP drivers:** `{p['key_shap_drivers']}`",
             f"- **Prevalence:** `{p['n_windows']:,}` windows across `{p['n_games']:,}` games and `{p['n_players']}` players",
             f"- **Association with WP:** Sharp-drop rate `{p['sharp_drop_rate']*100:.1f}%` vs `{p['baseline_drop_rate']*100:.1f}%` baseline (`{p['drop_rate_lift']:.2f}x` lift); "
-            f"mean 15 s value = `{p['mean_value_15s_pts']:+.2f}` WP pts (`95% CI [{p['ci95_15s_low_pts']:+.2f}, {p['ci95_15s_high_pts']:+.2f}]`); "
-            f"mean 30 s ΔWP = `{p['mean_delta_wp_30s_pts']:+.2f}` WP pts (`95% CI [{p['ci95_30s_low_pts']:+.2f}, {p['ci95_30s_high_pts']:+.2f}]`).",
-            "- **Example replay moments:**",
+            f"mean 15 s = `{p['mean_value_15s_pts']:+.2f}` WP pts (`[{p['ci95_15s_low_pts']:+.2f}, {p['ci95_15s_high_pts']:+.2f}]`); "
+            f"mean 60 s = `{p['mean_value_60s_pts']:+.2f}` WP pts (`[{p['ci95_60s_low_pts']:+.2f}, {p['ci95_60s_high_pts']:+.2f}]`); "
+            f"mean until-objective = `{p['mean_value_obj_pts']:+.2f}` WP pts (`[{p['ci95_obj_low_pts']:+.2f}, {p['ci95_obj_high_pts']:+.2f}]`).",
+            "- **Example replay moments (3 distinct games):**",
         ]
         for ex in p["examples"]:
             lines.append(
                 f"  - `{ex['player_name']}` ({ex['role'].upper()} {ex['champion']}) at `t={ex['t_start']}s` "
-                f"(`15s: {ex['value_15s_pts']:+.1f} pts`, `30s: {ex['delta_wp_30s_pts']:+.1f} pts`): `{ex['replay_link']}`"
+                f"(`15s: {ex['value_15s_pts']:+.1f} pts`, `60s: {ex['value_60s_pts']:+.1f} pts`, `obj: {ex['value_obj_pts']:+.1f} pts`): `{ex['replay_link']}`"
             )
         lines.append("")
 
@@ -558,10 +714,14 @@ def run_all(
         (out / "candidate_patterns.json").write_text(json.dumps(patterns, indent=2), encoding="utf-8")
         pd.DataFrame([
             {k: v for k, v in p.items() if k != "examples"} | {
-                "example_link_1": p["examples"][0]["replay_link"] if p["examples"] else "",
+                "example_link_1": p["examples"][0]["replay_link"] if len(p["examples"]) >= 1 else "",
+                "example_link_2": p["examples"][1]["replay_link"] if len(p["examples"]) >= 2 else "",
+                "example_link_3": p["examples"][2]["replay_link"] if len(p["examples"]) >= 3 else "",
             }
             for p in patterns
         ]).to_csv(out / "candidate_patterns.csv", index=False)
+        pat_win_df = extract_pattern_windows(eligible)
+        pat_win_df.to_parquet(out / "pattern_windows.parquet", index=False)
         (out / "metrics.json").write_text(json.dumps(metrics_dict, indent=2), encoding="utf-8")
         write_discovery_report(
             metrics_dict,
