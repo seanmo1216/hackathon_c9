@@ -462,3 +462,34 @@ Running log of tasks from `docs/PLAN.md` in execution order.
      | `607e969e-33d8-4aeb-9958-3ebdd7a81089` (`2796141`) | `t = 2415 s` (Red) | Blue `Wizer` / `Roamer` (Rumble top / Viktor mid, `7,739 → 10,592 → 5,266 u`) | `-60 s` (`2352 s`)<br>`-30 s` (`2382 s`)<br>`0 s` (`2412 s`) | `19.55%`<br>`19.55%`<br>`24.42%` | `18.70%` (`-0.85 pts`)<br>`18.70%` (`-0.85 pts`)<br>`20.91%` (`-3.50 pts`) | `80.45% → 81.30%` (`+0.85 pts`)<br>`80.45% → 81.30%` (`+0.85 pts`)<br>`75.58% → 79.09%` (`+3.50 pts`) |
   5. Regenerated `artifacts/wp_model/oof_predictions.parquet` and all 5 WP plots under `artifacts/wp_model/plots/`. Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_features.py tests/test_wp_model.py -q` → `20 passed in 4.92s`.
 - **Unverified / notes:** None.
+
+---
+
+## Step F — Rerun Downstream with Positional WP Model & Multi-Horizon Values
+
+### Step F.1 (Tasks 4.1 & 4.2) — Three-horizon window values (`15 s`, `60 s`, `until next major objective`)
+- **Status:** pass
+- **Files changed:** `src/windows.py`, `tests/test_windows.py`, `docs/features.md`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/windows.parquet` (git-ignored), `artifacts/windows_summary.json` (git-ignored), `artifacts/windows_report.md` (git-ignored), `artifacts/window_features.parquet` (git-ignored)
+- **Acceptance check & output:**
+  - Small 3-game test (`.\.venv\Scripts\python.exe -m src.windows --series 2754338`): `3,880` player windows across 3 games, mean value = `0.0000` WP pts across all 3 horizons, SD = `6.0055` WP pts (15 s).
+  - Full run across all `1,737` games (`744` series, `282` players): `2,267,440` player windows stored in `artifacts/windows.parquet` and `artifacts/window_features.parquet` (`97` columns); `26.89%` of windows resolve at a Baron, Dragon, Elder, or Atakhan kill within `90 s` (remaining `73.11%` use the `90 s` cap).
+  - **Distribution of Window Values Across Three Horizons (WP Points, `100 × (WP(end) - WP(start))`):**
+    | Metric | 15 s Horizon (`value_15s_pts`) | 60 s Horizon (`value_60s_pts`) | Until Next Major Objective / 90 s Cap (`value_obj_pts`) |
+    |---|---:|---:|---:|
+    | Count (player-windows) | 2,267,440 | 2,267,440 | 2,267,440 |
+    | Mean | +0.0000 | +0.0001 | +0.0001 |
+    | SD (std) | 5.4653 | 9.1984 | 9.9033 |
+    | Mean `|value|` | 3.1962 | 6.0062 | 6.6828 |
+    | Min | -70.7576 | -72.9437 | -74.1725 |
+    | p01 (1st pct) | -16.6933 | -26.8883 | -28.1590 |
+    | p05 (5th pct) | -8.4356 | -14.7113 | -15.9543 |
+    | p10 (10th pct) | -5.4496 | -10.0647 | -11.1478 |
+    | p25 (25th pct) | -1.7262 | -3.8914 | -4.5602 |
+    | p50 (Median) | +0.0000 | +0.0000 | +0.0000 |
+    | p75 (75th pct) | +1.7262 | +3.8914 | +4.5602 |
+    | p90 (90th pct) | +5.4496 | +10.0647 | +11.1478 |
+    | p95 (95th pct) | +8.4356 | +14.7113 | +15.9543 |
+    | p99 (99th pct) | +16.6933 | +26.8883 | +28.1590 |
+    | Max | +70.7576 | +72.9437 | +74.1725 |
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_windows.py tests/test_window_features.py -q` → `4 passed in 1.10s`.
+- **Unverified / notes:** None.

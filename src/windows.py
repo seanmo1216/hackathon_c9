@@ -25,6 +25,9 @@ from src.config import ARTIFACTS_DIR
 
 WINDOW_S = 15
 HORIZON_30S = 30
+HORIZON_60S = 60
+HORIZON_OBJ_CAP_S = 90
+MAJOR_RESOLVE_FAMILIES = ("baron", "dragon", "elder_dragon", "atakhan")
 DEFAULT_STRIDE_S = 15
 OOF_PATH = ARTIFACTS_DIR / "wp_model" / "oof_predictions.parquet"
 WINDOWS_PATH = ARTIFACTS_DIR / "windows.parquet"
@@ -32,44 +35,129 @@ SUMMARY_PATH = ARTIFACTS_DIR / "windows_summary.json"
 REPORT_PATH = ARTIFACTS_DIR / "windows_report.md"
 
 
+def _compute_game_horizon_targets(
+    oof_game: pd.DataFrame,
+    obj_game: pd.DataFrame | None,
+    window_s: int = WINDOW_S,
+    stride_s: int = DEFAULT_STRIDE_S,
+) -> pd.DataFrame:
+    """Compute t_end, wp_blue_end for 15 s, 30 s, 60 s, and until-next-major-objective (90 s cap) for one game."""
+    g = oof_game.sort_values("t_seconds", kind="stable")
+    grid_t = g["t_seconds"].to_numpy(dtype=int)
+    grid_wp = g["wp_pred"].to_numpy(dtype=float)
+    if len(grid_t) == 0:
+        return pd.DataFrame()
+    max_t = int(grid_t[-1])
+
+    if stride_s == 15:
+        starts_mask = (grid_t % 15) == 0
+    elif stride_s == 3:
+        starts_mask = np.ones(len(grid_t), dtype=bool)
+    else:
+        starts_mask = ((grid_t - 3) % stride_s) == 0
+
+    t_starts = grid_t[starts_mask]
+    wp_starts = grid_wp[starts_mask]
+    t_ends_15 = t_starts + int(window_s)
+
+    # Keep only starts where exact t_start + 15s exists on grid_t
+    idx_15 = np.searchsorted(grid_t, t_ends_15)
+    valid_15 = (idx_15 < len(grid_t)) & (grid_t[np.clip(idx_15, 0, len(grid_t) - 1)] == t_ends_15)
+    t_starts = t_starts[valid_15]
+    wp_starts = wp_starts[valid_15]
+    t_ends_15 = t_ends_15[valid_15]
+    wp_ends_15 = grid_wp[idx_15[valid_15]]
+    if len(t_starts) == 0:
+        return pd.DataFrame()
+
+    # 30 s forward (NaN if past end of game, for Task 4.6 compatibility)
+    t_ends_30 = t_starts + HORIZON_30S
+    idx_30 = np.searchsorted(grid_t, t_ends_30)
+    valid_30 = (idx_30 < len(grid_t)) & (grid_t[np.clip(idx_30, 0, len(grid_t) - 1)] == t_ends_30)
+    wp_ends_30 = np.where(valid_30, grid_wp[np.clip(idx_30, 0, len(grid_t) - 1)], np.nan)
+
+    # 60 s horizon (capped at max_t of game)
+    t_ends_60_target = np.minimum(t_starts + HORIZON_60S, max_t)
+    idx_60 = np.clip(np.searchsorted(grid_t, t_ends_60_target, side="left"), 0, len(grid_t) - 1)
+    t_ends_60 = grid_t[idx_60]
+    wp_ends_60 = grid_wp[idx_60]
+
+    # Until next major objective resolves (Baron, Dragon, Elder, Atakhan kill) or 90 s cap
+    obj_times = np.array([], dtype=float)
+    if obj_game is not None and not obj_game.empty:
+        sel = obj_game["objective_family"].isin(MAJOR_RESOLVE_FAMILIES) & (obj_game["action"] == "kill")
+        if sel.any():
+            obj_times = np.sort(
+                pd.to_numeric(obj_game.loc[sel, "t_seconds"], errors="coerce").dropna().to_numpy(dtype=float)
+            )
+
+    t_cap_90 = np.minimum(t_starts + HORIZON_OBJ_CAP_S, max_t).astype(float)
+    if len(obj_times) > 0:
+        next_obj_idx = np.searchsorted(obj_times, t_starts.astype(float), side="right")
+        has_next = next_obj_idx < len(obj_times)
+        next_obj_t = np.where(has_next, obj_times[np.clip(next_obj_idx, 0, len(obj_times) - 1)], np.inf)
+        resolved_in_cap = has_next & (next_obj_t <= (t_starts + HORIZON_OBJ_CAP_S))
+        target_obj_t = np.where(resolved_in_cap, np.minimum(next_obj_t, t_cap_90), t_cap_90)
+    else:
+        resolved_in_cap = np.zeros(len(t_starts), dtype=bool)
+        target_obj_t = t_cap_90
+
+    idx_obj = np.clip(np.searchsorted(grid_t, target_obj_t, side="left"), 0, len(grid_t) - 1)
+    t_ends_obj = grid_t[idx_obj]
+    wp_ends_obj = grid_wp[idx_obj]
+
+    return pd.DataFrame({
+        "game_id": str(g["game_id"].iloc[0]),
+        "series_id": str(g["series_id"].iloc[0]),
+        "blue_won": int(g["blue_won"].iloc[0]),
+        "t_start": t_starts,
+        "t_end": t_ends_15,
+        "t_end_60s": t_ends_60,
+        "t_end_obj": t_ends_obj,
+        "obj_resolved_within_90s": resolved_in_cap.astype(int),
+        "wp_blue_start": wp_starts,
+        "wp_blue_end": wp_ends_15,
+        "wp_blue_end_30s": wp_ends_30,
+        "wp_blue_end_60s": wp_ends_60,
+        "wp_blue_end_obj": wp_ends_obj,
+    })
+
+
 def build_series_windows(
     states_3s: pd.DataFrame,
     oof_series: pd.DataFrame,
     window_s: int = WINDOW_S,
     stride_s: int = DEFAULT_STRIDE_S,
+    objectives: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Build 15 s player windows for all games in one series."""
+    """Build 15 s player windows (with 15 s, 60 s, and until-objective horizons) for all games in one series."""
     if states_3s.empty or oof_series.empty:
         return pd.DataFrame()
 
+    if objectives is None and "series_id" in oof_series.columns and not oof_series.empty:
+        sid = str(oof_series["series_id"].iloc[0])
+        obj_path = ARTIFACTS_DIR / "objectives" / f"{sid}.parquet"
+        if obj_path.exists():
+            objectives = pd.read_parquet(obj_path)
+
     wp_cols = ["game_id", "t_seconds", "wp_pred", "blue_won", "series_id"]
     oof_sub = oof_series[wp_cols].drop_duplicates(["game_id", "t_seconds"]).copy()
-
-    # Select window start timestamps on the requested stride
-    if stride_s == 15:
-        starts_mask = (oof_sub["t_seconds"] % 15) == 0
-    elif stride_s == 3:
-        starts_mask = pd.Series(True, index=oof_sub.index)
-    else:
-        starts_mask = ((oof_sub["t_seconds"] - 3) % stride_s) == 0
-
-    starts = oof_sub.loc[starts_mask].rename(
-        columns={"t_seconds": "t_start", "wp_pred": "wp_blue_start"}
-    )
-    ends = oof_sub[["game_id", "t_seconds", "wp_pred"]].rename(
-        columns={"t_seconds": "t_end", "wp_pred": "wp_blue_end"}
-    )
-    ends_30 = oof_sub[["game_id", "t_seconds", "wp_pred"]].copy()
-    ends_30["t_start"] = ends_30["t_seconds"] - HORIZON_30S
-    ends_30 = ends_30[["game_id", "t_start", "wp_pred"]].rename(
-        columns={"wp_pred": "wp_blue_end_30s"}
+    obj_by_game = (
+        {str(k): v for k, v in objectives.groupby("game_id")}
+        if objectives is not None and not objectives.empty
+        else {}
     )
 
-    starts["t_end"] = starts["t_start"] + int(window_s)
-    team_win = starts.merge(ends, on=["game_id", "t_end"], how="inner")
-    if team_win.empty:
+    game_parts = []
+    for gid, g_oof in oof_sub.groupby("game_id", sort=False):
+        part = _compute_game_horizon_targets(
+            g_oof, obj_by_game.get(str(gid)), window_s=window_s, stride_s=stride_s
+        )
+        if not part.empty:
+            game_parts.append(part)
+    if not game_parts:
         return pd.DataFrame()
-    team_win = team_win.merge(ends_30, on=["game_id", "t_start"], how="left")
+    team_win = pd.concat(game_parts, ignore_index=True)
 
     player_cols = [
         "game_id", "t_seconds", "player_id", "player_name",
@@ -86,6 +174,8 @@ def build_series_windows(
     wp_b_start = merged["wp_blue_start"].to_numpy(dtype=float)
     wp_b_end = merged["wp_blue_end"].to_numpy(dtype=float)
     wp_b_30 = merged["wp_blue_end_30s"].to_numpy(dtype=float)
+    wp_b_60 = merged["wp_blue_end_60s"].to_numpy(dtype=float)
+    wp_b_obj = merged["wp_blue_end_obj"].to_numpy(dtype=float)
     blue_won = merged["blue_won"].to_numpy(dtype=int)
 
     wp_start = np.where(is_blue, wp_b_start, 1.0 - wp_b_start)
@@ -93,6 +183,10 @@ def build_series_windows(
     value = wp_end - wp_start
     wp_end_30s = np.where(is_blue, wp_b_30, 1.0 - wp_b_30)
     delta_wp_30s = wp_end_30s - wp_start
+    wp_end_60s = np.where(is_blue, wp_b_60, 1.0 - wp_b_60)
+    value_60s = wp_end_60s - wp_start
+    wp_end_obj = np.where(is_blue, wp_b_obj, 1.0 - wp_b_obj)
+    value_obj = wp_end_obj - wp_start
     team_won = np.where(is_blue, blue_won, 1 - blue_won)
 
     out = pd.DataFrame({
@@ -100,6 +194,9 @@ def build_series_windows(
         "series_id": merged["series_id"].astype(str).to_numpy(),
         "t_start": merged["t_start"].astype(int).to_numpy(),
         "t_end": merged["t_end"].astype(int).to_numpy(),
+        "t_end_60s": merged["t_end_60s"].astype(int).to_numpy(),
+        "t_end_obj": merged["t_end_obj"].astype(int).to_numpy(),
+        "obj_resolved_within_90s": merged["obj_resolved_within_90s"].astype(int).to_numpy(),
         "player_id": merged["player_id"].astype(str).to_numpy(),
         "player_name": merged["player_name"].astype(str).to_numpy(),
         "team_id": merged["team_id"].astype(str).to_numpy(),
@@ -110,8 +207,16 @@ def build_series_windows(
         "wp_end": wp_end,
         "value": value,
         "value_pts": value * 100.0,
+        "value_15s": value,
+        "value_15s_pts": value * 100.0,
         "wp_end_30s": wp_end_30s,
         "delta_wp_30s": delta_wp_30s,
+        "wp_end_60s": wp_end_60s,
+        "value_60s": value_60s,
+        "value_60s_pts": value_60s * 100.0,
+        "wp_end_obj": wp_end_obj,
+        "value_obj": value_obj,
+        "value_obj_pts": value_obj * 100.0,
         "team_won": team_won,
     })
     return out
@@ -189,6 +294,10 @@ def compute_team_window_stats(oof_df: pd.DataFrame, window_s: int = WINDOW_S) ->
 def summarize_windows(windows_df: pd.DataFrame, oof_df: pd.DataFrame) -> dict[str, Any]:
     val = windows_df["value"].to_numpy(dtype=float)
     val_pts = windows_df["value_pts"].to_numpy(dtype=float)
+    val_60 = windows_df["value_60s"].to_numpy(dtype=float)
+    val_60_pts = windows_df["value_60s_pts"].to_numpy(dtype=float)
+    val_obj = windows_df["value_obj"].to_numpy(dtype=float)
+    val_obj_pts = windows_df["value_obj_pts"].to_numpy(dtype=float)
     blue_val = windows_df.loc[windows_df["side"] == "blue", "value"].to_numpy(dtype=float)
     red_val = windows_df.loc[windows_df["side"] == "red", "value"].to_numpy(dtype=float)
     return {
@@ -198,53 +307,60 @@ def summarize_windows(windows_df: pd.DataFrame, oof_df: pd.DataFrame) -> dict[st
         "n_players": int(windows_df["player_id"].nunique()),
         "mean_value": float(np.mean(val)),
         "mean_value_pts": float(np.mean(val_pts)),
+        "mean_value_60s_pts": float(np.mean(val_60_pts)),
+        "mean_value_obj_pts": float(np.mean(val_obj_pts)),
+        "obj_resolved_within_90s_share": float(windows_df["obj_resolved_within_90s"].mean()),
         "mean_value_blue": float(np.mean(blue_val)),
         "mean_value_red": float(np.mean(red_val)),
         "mean_value_blue_pts": float(np.mean(blue_val) * 100.0),
         "mean_value_red_pts": float(np.mean(red_val) * 100.0),
         "window_value_distribution": _distribution_stats(val),
         "window_value_distribution_pts": _distribution_stats(val_pts),
+        "window_value_15s_distribution_pts": _distribution_stats(val_pts),
+        "window_value_60s_distribution": _distribution_stats(val_60),
+        "window_value_60s_distribution_pts": _distribution_stats(val_60_pts),
+        "window_value_obj_distribution": _distribution_stats(val_obj),
+        "window_value_obj_distribution_pts": _distribution_stats(val_obj_pts),
         "consecutive_3s_noise": compute_consecutive_3s_wp_noise(oof_df),
         "team_window_comparison": compute_team_window_stats(oof_df),
     }
 
 
 def write_windows_report(summary: dict[str, Any], path: Path = REPORT_PATH) -> None:
-    d_prob = summary["window_value_distribution"]
     d_pts = summary["window_value_distribution_pts"]
+    d60_pts = summary["window_value_60s_distribution_pts"]
+    dobj_pts = summary["window_value_obj_distribution_pts"]
     n3 = summary["consecutive_3s_noise"]
     n3_abs_pts = n3["abs_distribution_pts"]
-    tw = summary["team_window_comparison"]
-    s3_pts = tw["stride_3s_all_players_pts"]
 
     lines = [
-        "# Task 4.1 — 15 s Player Windows and Value Distribution Report",
+        "# Task 4.1 — Player Windows and Multi-Horizon Value Distribution Report",
         "",
         f"- **Series:** `{summary['n_series']}` | **Games:** `{summary['n_games']}` | "
         f"**Players:** `{summary['n_players']}` | **Player windows (15 s stride):** `{summary['n_player_windows']:,}`",
-        f"- **Overall mean window value:** `{summary['mean_value']:+.6f}` (`{summary['mean_value_pts']:+.4f}` WP pts)",
-        f"- **Blue-side mean window value:** `{summary['mean_value_blue']:+.6f}` (`{summary['mean_value_blue_pts']:+.4f}` WP pts)",
-        f"- **Red-side mean window value:** `{summary['mean_value_red']:+.6f}` (`{summary['mean_value_red_pts']:+.4f}` WP pts)",
+        f"- **Overall mean window value (15 s / 60 s / until-objective):** "
+        f"`{summary['mean_value_pts']:+.4f}` / `{summary['mean_value_60s_pts']:+.4f}` / `{summary['mean_value_obj_pts']:+.4f}` WP pts",
+        f"- **Share of windows resolving at a major objective within 90 s:** `{summary['obj_resolved_within_90s_share']*100:.2f}%`",
         "",
-        "## 1. Distribution of 15 s Window Values (`value = WP(end) - WP(start)`)",
+        "## 1. Distribution of Window Values Across Three Horizons (WP Points, `100 × (WP(end) - WP(start))`)",
         "",
-        "| Metric | Probability (`[-1, 1]`) | WP Points (`× 100`, stride=15s) | WP Points (`× 100`, stride=3s) |",
+        "| Metric | 15 s Horizon (`value_15s_pts`) | 60 s Horizon (`value_60s_pts`) | Until Next Major Objective / 90 s Cap (`value_obj_pts`) |",
         "|---|---:|---:|---:|",
-        f"| Count (player-windows) | {d_prob['count']:,} | {d_pts['count']:,} | {s3_pts['count']:,} × 5 |",
-        f"| Mean | {d_prob['mean']:+.6f} | {d_pts['mean']:+.4f} | {s3_pts['mean']:+.4f} |",
-        f"| SD (std) | {d_prob['sd']:.6f} | {d_pts['sd']:.4f} | {s3_pts['sd']:.4f} |",
-        f"| Mean `|value|` | {d_prob['mean_abs']:.6f} | {d_pts['mean_abs']:.4f} | {s3_pts['mean_abs']:.4f} |",
-        f"| Min | {d_prob['min']:+.6f} | {d_pts['min']:+.4f} | {s3_pts['min']:+.4f} |",
-        f"| p01 (1st pct) | {d_prob['p01']:+.6f} | {d_pts['p01']:+.4f} | {s3_pts['p01']:+.4f} |",
-        f"| p05 (5th pct) | {d_prob['p05']:+.6f} | {d_pts['p05']:+.4f} | {s3_pts['p05']:+.4f} |",
-        f"| p10 (10th pct) | {d_prob['p10']:+.6f} | {d_pts['p10']:+.4f} | {s3_pts['p10']:+.4f} |",
-        f"| p25 (25th pct) | {d_prob['p25']:+.6f} | {d_pts['p25']:+.4f} | {s3_pts['p25']:+.4f} |",
-        f"| p50 (Median) | {d_prob['p50']:+.6f} | {d_pts['p50']:+.4f} | {s3_pts['p50']:+.4f} |",
-        f"| p75 (75th pct) | {d_prob['p75']:+.6f} | {d_pts['p75']:+.4f} | {s3_pts['p75']:+.4f} |",
-        f"| p90 (90th pct) | {d_prob['p90']:+.6f} | {d_pts['p90']:+.4f} | {s3_pts['p90']:+.4f} |",
-        f"| p95 (95th pct) | {d_prob['p95']:+.6f} | {d_pts['p95']:+.4f} | {s3_pts['p95']:+.4f} |",
-        f"| p99 (99th pct) | {d_prob['p99']:+.6f} | {d_pts['p99']:+.4f} | {s3_pts['p99']:+.4f} |",
-        f"| Max | {d_prob['max']:+.6f} | {d_pts['max']:+.4f} | {s3_pts['max']:+.4f} |",
+        f"| Count (player-windows) | {d_pts['count']:,} | {d60_pts['count']:,} | {dobj_pts['count']:,} |",
+        f"| Mean | {d_pts['mean']:+.4f} | {d60_pts['mean']:+.4f} | {dobj_pts['mean']:+.4f} |",
+        f"| SD (std) | {d_pts['sd']:.4f} | {d60_pts['sd']:.4f} | {dobj_pts['sd']:.4f} |",
+        f"| Mean `|value|` | {d_pts['mean_abs']:.4f} | {d60_pts['mean_abs']:.4f} | {dobj_pts['mean_abs']:.4f} |",
+        f"| Min | {d_pts['min']:+.4f} | {d60_pts['min']:+.4f} | {dobj_pts['min']:+.4f} |",
+        f"| p01 (1st pct) | {d_pts['p01']:+.4f} | {d60_pts['p01']:+.4f} | {dobj_pts['p01']:+.4f} |",
+        f"| p05 (5th pct) | {d_pts['p05']:+.4f} | {d60_pts['p05']:+.4f} | {dobj_pts['p05']:+.4f} |",
+        f"| p10 (10th pct) | {d_pts['p10']:+.4f} | {d60_pts['p10']:+.4f} | {dobj_pts['p10']:+.4f} |",
+        f"| p25 (25th pct) | {d_pts['p25']:+.4f} | {d60_pts['p25']:+.4f} | {dobj_pts['p25']:+.4f} |",
+        f"| p50 (Median) | {d_pts['p50']:+.4f} | {d60_pts['p50']:+.4f} | {dobj_pts['p50']:+.4f} |",
+        f"| p75 (75th pct) | {d_pts['p75']:+.4f} | {d60_pts['p75']:+.4f} | {dobj_pts['p75']:+.4f} |",
+        f"| p90 (90th pct) | {d_pts['p90']:+.4f} | {d60_pts['p90']:+.4f} | {dobj_pts['p90']:+.4f} |",
+        f"| p95 (95th pct) | {d_pts['p95']:+.4f} | {d60_pts['p95']:+.4f} | {dobj_pts['p95']:+.4f} |",
+        f"| p99 (99th pct) | {d_pts['p99']:+.4f} | {d60_pts['p99']:+.4f} | {dobj_pts['p99']:+.4f} |",
+        f"| Max | {d_pts['max']:+.4f} | {d60_pts['max']:+.4f} | {dobj_pts['max']:+.4f} |",
         "",
         "## 2. Consecutive 3 s Row WP Change (`|WP(t+3) - WP(t)|`) — Noise Check",
         "",
@@ -263,11 +379,14 @@ def write_windows_report(summary: dict[str, Any], path: Path = REPORT_PATH) -> N
 
 def _worker_series(args: tuple[str, str, pd.DataFrame, int, int]) -> pd.DataFrame:
     sid, art_str, oof_series, window_s, stride_s = args
-    st_path = Path(art_str) / "states_3s" / f"{sid}.parquet"
+    art = Path(art_str)
+    st_path = art / "states_3s" / f"{sid}.parquet"
+    obj_path = art / "objectives" / f"{sid}.parquet"
     if not st_path.exists():
         return pd.DataFrame()
     states_3s = pd.read_parquet(st_path)
-    return build_series_windows(states_3s, oof_series, window_s=window_s, stride_s=stride_s)
+    objectives = pd.read_parquet(obj_path) if obj_path.exists() else None
+    return build_series_windows(states_3s, oof_series, window_s=window_s, stride_s=stride_s, objectives=objectives)
 
 
 def run_all(

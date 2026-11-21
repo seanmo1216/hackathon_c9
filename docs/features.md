@@ -24,6 +24,9 @@ Win probability values (`wp_start`, `wp_end`, `value`) and team-context diffs (`
 | `wp_end` | `float` | Held-out OOF calibrated win probability for the player's team at `t_end` (`[0, 1]`). |
 | `value` | `float` | 15 s window value `wp_end - wp_start` (`[-1, 1]`). |
 | `value_pts` | `float` | 15 s window value in WP percentage points (`100 * value`). |
+| `value_15s`, `value_15s_pts` | `float` | Explicit 15 s horizon value (`[-1, 1]` and WP percentage points). |
+| `t_end_60s`, `wp_end_60s`, `value_60s`, `value_60s_pts` | `int`, `float` | 60 s horizon end timestamp (`min(t_start + 60, max_t)`), team WP at `t_end_60s`, and 60 s WP change (`[-1, 1]` and WP points). |
+| `t_end_obj`, `obj_resolved_within_90s`, `wp_end_obj`, `value_obj`, `value_obj_pts` | `int`, `float` | Until-next-major-objective horizon: resolves when Baron, Dragon, Elder, or Atakhan is taken after `t_start`, or at a `90 s` cap (`min(t_start + 90, max_t)`). |
 | `wp_end_30s` | `float` | Held-out OOF calibrated win probability for the player's team at `t_start + 30` (`NaN` near end of game). |
 | `delta_wp_30s` | `float` | 30 s forward WP change `wp_end_30s - wp_start` (used in Task 4.6 discovery). |
 | `team_won` | `int` | `1` if the player's team won the game, `0` otherwise. |
