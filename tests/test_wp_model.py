@@ -17,9 +17,13 @@ def small_df():
     if not wm.FEATURES_PATH.exists():
         pytest.skip("artifacts/wp_features.parquet missing")
     df = wm.load_features()
-    df = df[df["series_id"].isin(["2754338", "2754505", "3011399"])]
-    won = df.groupby("game_id")["blue_won"].first().sort_index()
-    games = list(won[won == 1].index[:3]) + list(won[won == 0].index[:3])
+    # Pick 6 distinct series (1 game per series: 3 Blue wins, 3 Red wins) for series-grouped CV
+    first_game_per_series = df.groupby("series_id", sort=True).agg(
+        game_id=("game_id", "first"), blue_won=("blue_won", "first")
+    )
+    win_games = list(first_game_per_series[first_game_per_series["blue_won"] == 1]["game_id"][:3])
+    loss_games = list(first_game_per_series[first_game_per_series["blue_won"] == 0]["game_id"][:3])
+    games = win_games + loss_games
     return df[df["game_id"].isin(games)].reset_index(drop=True)
 
 
@@ -30,26 +34,33 @@ def small_run(small_df):
 
 def test_constraints_cover_features():
     assert set(wm.WP_FEATURE_COLS) == set(wm.MONOTONE_CONSTRAINTS)
-    assert len(wm.WP_FEATURE_COLS) == 35
+    assert "patch_num" not in wm.WP_FEATURE_COLS
+    assert len(wm.WP_FEATURE_COLS) == 34
     assert sum(v == 1 for v in wm.MONOTONE_CONSTRAINTS.values()) == 30
     assert all(wm.MONOTONE_CONSTRAINTS[c] == 0 for c in
-               ["game_time", "next_dragon_timer", "next_baron_timer", "patch_num", "blue_side"])
+               ["game_time", "next_dragon_timer", "next_baron_timer", "blue_side"])
 
 
 def test_small_subset_has_both_classes_and_6_games(small_df):
     assert small_df["game_id"].nunique() == 6
+    assert small_df["series_id"].nunique() == 6
     assert set(small_df["blue_won"].unique()) == {0, 1}
 
 
-def test_groupkfold_game_isolation(small_df, small_run):
+def test_groupkfold_series_isolation(small_df, small_run):
     oof, bundle = small_run
-    for tr, te in GroupKFold(n_splits=3).split(small_df, groups=small_df["game_id"]):
+    for tr, te in GroupKFold(n_splits=3).split(small_df, groups=small_df["series_id"]):
+        assert not set(small_df.iloc[tr]["series_id"]) & set(small_df.iloc[te]["series_id"])
         assert not set(small_df.iloc[tr]["game_id"]) & set(small_df.iloc[te]["game_id"])
-    seen: list[str] = []
+    seen_series: list[str] = []
+    seen_games: list[str] = []
     for f in bundle["folds"]:
-        assert not set(f["test_games"]) & set(seen)
-        seen += f["test_games"]
-    assert sorted(seen) == sorted(small_df["game_id"].unique())
+        assert not set(f["test_series"]) & set(seen_series)
+        assert not set(f["test_games"]) & set(seen_games)
+        seen_series += f["test_series"]
+        seen_games += f["test_games"]
+    assert sorted(seen_series) == sorted(small_df["series_id"].unique())
+    assert sorted(seen_games) == sorted(small_df["game_id"].unique())
     assert oof["wp_pred"].notna().all() and oof["wp_raw"].notna().all()
     assert oof["wp_pred"].between(0.001, 0.999).all()
 

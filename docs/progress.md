@@ -240,3 +240,69 @@ Running log of tasks from `docs/PLAN.md` in execution order.
   - Command: `(git 'ls-files') -match '\.(zst|jsonl|parquet|sqlite|duckdb)$|stl-hackathon-2026-grid-starter'` → printed nothing (`0` matches).
   - Committed staged files with message `"Phases 0-3 work, replay layout fixes, plan updates"`.
 - **Unverified / notes:** None.
+
+---
+
+## Step B — Fix the Phase 3 WP Model (`series_id` grouping, feature checks, `patch_num` ablation)
+- **Status:** pass
+- **Files changed:** `src/wp_model.py`, `tests/test_wp_model.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/wp_model/{model.pkl,oof_predictions.parquet,calibration_table.csv,calibration_table_all_models.csv,calibration_curve.png,metrics.json,wp_model_report.md,wp_curves_summary.md,plots/*.png}` (git-ignored)
+- **Acceptance check & output:**
+  1. **Feature sanity across all 35 WP features (`1,145,775` rows, `1,737` games):**
+     | Feature | Non-zero share | Min | Max |
+     |---|---:|---:|---:|
+     | `gold_diff` | 0.97011 | -20126.000 | 20216.000 |
+     | `gold_diff_ratio` | 0.97011 | -0.232 | 1.502 |
+     | `unspent_gold_diff` | 0.96712 | -15827.000 | 11181.000 |
+     | `xp_diff` | 0.77654 | -24938.000 | 24055.000 |
+     | `level_diff` | 0.74352 | -16.000 | 28.000 |
+     | `max_level_diff` | 0.37465 | -4.000 | 4.000 |
+     | `kills_diff` | 0.73390 | -27.000 | 26.000 |
+     | `towers_diff` | 0.45000 | -14.000 | 12.000 |
+     | `plates_diff` | 0.71320 | -40.000 | 43.000 |
+     | `inhibitors_diff` | 0.05517 | -3.000 | 3.000 |
+     | `total_inhibitors_diff` | 0.06566 | -6.000 | 5.000 |
+     | `dragons_diff` | 0.62671 | -4.000 | 4.000 |
+     | `ocean_drake_diff` | 0.28715 | -4.000 | 4.000 |
+     | `infernal_drake_diff` | 0.27295 | -3.000 | 3.000 |
+     | `mountain_drake_diff` | 0.28930 | -4.000 | 4.000 |
+     | `cloud_drake_diff` | 0.28458 | -3.000 | 3.000 |
+     | `hextech_drake_diff` | 0.28717 | -4.000 | 4.000 |
+     | `chemtech_drake_diff` | 0.24601 | -3.000 | 3.000 |
+     | `grubs_diff` | 0.69880 | -6.000 | 6.000 |
+     | `heralds_diff` | 0.49756 | -1.000 | 1.000 |
+     | `atakhan_diff` | 0.08844 | -1.000 | 1.000 |
+     | `soul_diff` | 0.06888 | -1.000 | 1.000 |
+     | `baron_active_diff` | 0.09664 | -1.000 | 1.000 |
+     | `baron_buff_remaining_diff` | 0.09626 | -180.000 | 180.000 |
+     | `elder_active_diff` | 0.00544 | -1.000 | 1.000 |
+     | `elder_buff_remaining_diff` | 0.00542 | -150.000 | 150.000 |
+     | `alive_diff` | 0.20736 | -5.000 | 5.000 |
+     | `hp_pct_sum_diff` | 0.84972 | -62.250 | 99.620 |
+     | `respawn_timer_diff` | 0.22423 | -330.000 | 390.000 |
+     | `ults_ready_diff` | 0.45755 | -5.000 | 5.000 |
+     | `game_time` | 1.00000 | 3.000 | 3555.000 |
+     | `next_dragon_timer` | 0.79504 | 0.000 | 360.000 |
+     | `next_baron_timer` | 0.85247 | 0.000 | 1497.000 |
+     | `patch_num` (candidate) | 1.00000 | 15.010 | 16.170 |
+     | `blue_side` | 1.00000 | 1.000 | 1.000 |
+     - Cross-check against `objectives` table on 3 games with Baron, inhibitors, and Elder Dragon (`83121f02-898f-4172-8cc7-9bb2c88c5509` in series `2748705`, `6d5e13d7-03e0-4e34-993e-603df7cbdb2c` in series `2748721`, `ab7eabbf-18e8-464e-bb5d-00048004aee1` in series `2754338`):
+       - `83121f02` (Blue `47370` vs Red `47380`): 3 Baron kills (`1585s` Blue, `1996s`/`2401s` Red) → `baron_active_diff` `nz=0.1903, min=-1, max=1`; 1 Elder kill (`2457s` Blue) → `elder_active_diff` `nz=0.0539, min=0, max=1`; 4 Red inhibitor destroys minus 2 respawns → `inhibitors_diff` `nz=0.2156, min=-2, final=-2`, `total_inhibitors_diff` `nz=0.2643, final=-4`; 5 Blue vs 11 Red tower destroys → `towers_diff` `nz=0.5275, min=-6, max=2, final=-6`.
+       - `6d5e13d7` (Blue `47370` vs Red `53165`): 2 Baron kills (`1662s` Blue, `2156s` Red) → `baron_active_diff` `nz=0.1553, min=-1, max=1`; 1 Elder kill (`2186s` Red) → `elder_active_diff` `nz=0.0642, min=-1, max=0`; 2 Red inhibitor destroys, 0 respawns → `inhibitors_diff` & `total_inhibitors_diff` `nz=0.0167, final=-2`; 4 Blue vs 10 Red tower destroys → `towers_diff` `nz=0.5237, min=-6, max=3, final=-6`.
+       - `ab7eabbf` (Blue `52817` vs Red `47961`): 3 Red Baron kills (`1600s, 2015s, 2395s`) → `baron_active_diff` `nz=0.1782, min=-1, final=-1`; 1 Red Elder kill (`2436s`) → `elder_active_diff` `nz=0.0170, min=-1, final=-1`; 4 Red inhibitor destroys minus 3 respawns → `inhibitors_diff` `nz=0.1297, min=-3, final=-1`, `total_inhibitors_diff` `nz=0.1297, final=-4`; 3 Blue vs 11 Red tower destroys → `towers_diff` `nz=0.4436, min=-8, max=2, final=-8`.
+       - All 5 checked features match `objectives` 100%; none are wrongly zero.
+  2. **Series-grouped CV (`GroupKFold` + inner `StratifiedGroupKFold` by `series_id`) and `patch_num` ablation (`744` series, `1,737` games, `1,145,775` rows):**
+     | Variant | Features | Log Loss | Brier | ROC AUC | Accuracy | Max Decile Error (All / Quantile / Uniform) | Mean Pred Blue WP (`t <= 60 s`) | Actual Blue Win Rate |
+     |---|---:|---:|---:|---:|---:|---|---:|---:|
+     | With `patch_num` | 35 | `0.5229` (`0.522890`) | `0.1785` (`0.178512`) | `0.8037` (`0.803701`) | `0.7123` | `0.0139` (`1.39 pts` / `1.10 pts` / `1.39 pts`) | `0.5231` (`0.523080`) | `0.5279` (`0.527922`) |
+     | **Without `patch_num` (kept)** | **34** | **`0.5212` (`0.521179`)** | **`0.1778` (`0.177831`)** | **`0.8054` (`0.805407`)** | **`0.7131`** | **`0.0111` (`1.11 pts` / `0.95 pts` / `1.11 pts`)** | **`0.5202` (`0.520161`)** | **`0.5279` (`0.527922`)** |
+     - Decision: Dropping `patch_num` **improves** log loss by `-0.001711` (and improves Brier, AUC, and calibration error), so `patch_num` is dropped per the `0.003` rule.
+  3. **Final model (`without_patch_num`, series-grouped) metrics by game-time bucket:**
+     | Game-Time Bucket | Rows | Games | Log Loss | Brier | ROC AUC | Accuracy | Mean Pred WP | Actual Win Rate | Max Decile Error |
+     |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+     | `0-10 min` (`t <= 600 s`) | 347,257 | 1,737 | `0.6629` | `0.2356` | `0.6260` | `0.5842` | `0.5259` | `0.5277` | `0.0852` |
+     | `10-20 min` (`600 < t <= 1200 s`) | 347,200 | 1,736 | `0.5431` | `0.1847` | `0.7924` | `0.7108` | `0.5280` | `0.5276` | `0.0266` |
+     | `20-30 min` (`1200 < t <= 1800 s`) | 321,593 | 1,736 | `0.3878` | `0.1258` | `0.9038` | `0.8169` | `0.5275` | `0.5253` | `0.0237` |
+     | `30+ min` (`t > 1800 s`) | 129,725 | 1,152 | `0.4139` | `0.1339` | `0.8913` | `0.8071` | `0.5012` | `0.5041` | `0.0436` |
+  4. Regenerated `artifacts/wp_model/oof_predictions.parquet` and all 5 WP curve plots under `artifacts/wp_model/plots/`.
+  5. Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_model.py -q` → `11 passed in 2.75s`.
+- **Unverified / notes:** None.

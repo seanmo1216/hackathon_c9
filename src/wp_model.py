@@ -1,4 +1,4 @@
-"""Win-probability model: monotonic LightGBM + isotonic calibration, GroupKFold by game_id.
+"""Win-probability model: monotonic LightGBM + isotonic calibration, GroupKFold by series_id.
 
 Run: python -m src.wp_model [--games N | --series 2754338 2754505 3011399] [--out DIR]
 """
@@ -44,9 +44,13 @@ _PLUS = [
     "baron_buff_remaining_diff", "elder_active_diff", "elder_buff_remaining_diff",
     "alive_diff", "hp_pct_sum_diff", "respawn_timer_diff", "ults_ready_diff",
 ]
-_CONTEXT = ["game_time", "next_dragon_timer", "next_baron_timer", "patch_num", "blue_side"]
-WP_FEATURE_COLS: list[str] = _PLUS + _CONTEXT
-MONOTONE_CONSTRAINTS: dict[str, int] = {**{c: 1 for c in _PLUS}, **{c: 0 for c in _CONTEXT}}
+_CONTEXT_WITH_PATCH = ["game_time", "next_dragon_timer", "next_baron_timer", "patch_num", "blue_side"]
+_CONTEXT = ["game_time", "next_dragon_timer", "next_baron_timer", "blue_side"]
+WP_FEATURE_COLS_WITH_PATCH: list[str] = _PLUS + _CONTEXT_WITH_PATCH
+WP_FEATURE_COLS_NO_PATCH: list[str] = _PLUS + _CONTEXT
+WP_FEATURE_COLS: list[str] = list(WP_FEATURE_COLS_NO_PATCH)
+ALL_MONOTONE_CONSTRAINTS: dict[str, int] = {c: (1 if c in _PLUS else 0) for c in WP_FEATURE_COLS_WITH_PATCH}
+MONOTONE_CONSTRAINTS: dict[str, int] = {c: (1 if c in _PLUS else 0) for c in WP_FEATURE_COLS}
 
 LGB_PARAMS = dict(
     n_estimators=500, learning_rate=0.03, num_leaves=31, min_child_samples=500,
@@ -93,18 +97,21 @@ def calibration_table(y: np.ndarray, p: np.ndarray) -> pd.DataFrame:
 
 
 def _fit_fold(train: pd.DataFrame, features: list[str], params: dict, rng: np.random.RandomState):
-    """Inner 3-fold GroupKFold OOF on train games -> isotonic fitted on out-of-sample raw preds.
+    """Inner 3-fold GroupKFold OOF on train series -> isotonic fitted on out-of-sample raw preds.
 
     Early stopping uses the inner validation fold; the final model is refit on all train
-    games with the mean best iteration. Nothing from the outer test games is used.
+    series with the mean best iteration. Nothing from the outer test series is used.
     """
-    mono = [MONOTONE_CONSTRAINTS[c] for c in features]
+    mono = [ALL_MONOTONE_CONSTRAINTS[c] for c in features]
     train = train.reset_index(drop=True)
     oof_raw = np.full(len(train), np.nan)
     best_iters = []
-    inner = StratifiedGroupKFold(n_splits=3, shuffle=True, random_state=int(rng.randint(1 << 30)))
-    for fit_idx, val_idx in inner.split(train, train["blue_won"], groups=train["game_id"]):
+    n_series = int(train["series_id"].nunique())
+    n_inner = min(3, n_series)
+    inner = StratifiedGroupKFold(n_splits=n_inner, shuffle=True, random_state=int(rng.randint(1 << 30)))
+    for fit_idx, val_idx in inner.split(train, train["blue_won"], groups=train["series_id"]):
         fit, val = train.iloc[fit_idx], train.iloc[val_idx]
+        assert not set(fit["series_id"]) & set(val["series_id"])
         m = lgb.LGBMClassifier(monotone_constraints=mono, **params)
         m.fit(fit[features], fit["blue_won"], eval_set=[(val[features], val["blue_won"])],
               callbacks=[lgb.early_stopping(50, verbose=False)])
@@ -124,9 +131,10 @@ def _baseline(train, test, cols):
     return clf.predict_proba(test[cols])[:, 1]
 
 
-def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = None):
+def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = None,
+                   features: list[str] | None = None):
     params = {**LGB_PARAMS, **(params or {})}
-    features = WP_FEATURE_COLS
+    features = list(features if features is not None else WP_FEATURE_COLS)
     df = df.reset_index(drop=True)
     oof = pd.DataFrame({
         "game_id": df["game_id"], "series_id": df["series_id"],
@@ -136,10 +144,12 @@ def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = No
     })
     rng = np.random.RandomState(SEED)
     bundle = {"models": [], "calibrators": [], "features": features,
-              "monotone_constraints": MONOTONE_CONSTRAINTS, "seed": SEED, "folds": []}
+              "monotone_constraints": {c: ALL_MONOTONE_CONSTRAINTS[c] for c in features},
+              "seed": SEED, "folds": []}
     gkf = GroupKFold(n_splits=n_splits)
-    for k, (tr, te) in enumerate(gkf.split(df, df["blue_won"], groups=df["game_id"])):
+    for k, (tr, te) in enumerate(gkf.split(df, df["blue_won"], groups=df["series_id"])):
         train, test = df.iloc[tr], df.iloc[te]
+        assert not set(train["series_id"]) & set(test["series_id"])
         assert not set(train["game_id"]) & set(test["game_id"])
         model, iso = _fit_fold(train, features, params, rng)
         raw = model.predict_proba(test[features])[:, 1]
@@ -150,8 +160,11 @@ def cross_validate(df: pd.DataFrame, n_splits: int = 5, params: dict | None = No
         oof.loc[te, "fold"] = k
         bundle["models"].append(model)
         bundle["calibrators"].append(iso)
-        bundle["folds"].append({"fold": k, "n_trees": int(model.n_estimators),
-                                "test_games": sorted(test["game_id"].unique().tolist())})
+        bundle["folds"].append({
+            "fold": k, "n_trees": int(model.n_estimators),
+            "test_series": sorted(test["series_id"].unique().tolist()),
+            "test_games": sorted(test["game_id"].unique().tolist()),
+        })
     return oof, bundle
 
 
@@ -162,9 +175,60 @@ def predict_wp(bundle: dict, X: pd.DataFrame) -> np.ndarray:
     return np.mean(ps, axis=0)
 
 
+TIME_BUCKETS: list[tuple[str, float, float]] = [
+    ("0-10 min", 0.0, 600.0),
+    ("10-20 min", 600.0, 1200.0),
+    ("20-30 min", 1200.0, 1800.0),
+    ("30+ min", 1800.0, float("inf")),
+]
+
+
+def time_bucket_metrics(oof: pd.DataFrame, col: str = "wp_pred") -> list[dict[str, float | int | str]]:
+    """Metrics by game-time bucket (0-10, 10-20, 20-30, 30+ min)."""
+    rows: list[dict[str, float | int | str]] = []
+    t = oof["t_seconds"].to_numpy(dtype=float)
+    y = oof["blue_won"].to_numpy()
+    p = oof[col].to_numpy()
+    for label, lo, hi in TIME_BUCKETS:
+        mask = (t <= hi) if lo == 0.0 else ((t > lo) & (t <= hi))
+        n = int(mask.sum())
+        if n == 0:
+            continue
+        yk, pk = y[mask], p[mask]
+        m = metrics(yk, pk)
+        cal = calibration_table(yk, pk)
+        rows.append({
+            "bucket": label,
+            "n_rows": n,
+            "n_games": int(oof.loc[mask, "game_id"].nunique()),
+            **m,
+            "mean_pred": float(pk.mean()),
+            "actual_win_rate": float(yk.mean()),
+            "max_decile_abs_error": float(cal["abs_error"].max()),
+        })
+    return rows
+
+
 def summarize(oof: pd.DataFrame, bundle: dict) -> dict:
     y = oof["blue_won"].to_numpy()
-    out: dict = {"n_rows": int(len(oof)), "n_games": int(oof["game_id"].nunique()), "models": {}}
+    early_mask = (oof["t_seconds"] <= 60).to_numpy()
+    game_win_rate = float(oof.groupby("game_id")["blue_won"].first().mean())
+    early_row_win_rate = float(y[early_mask].mean()) if early_mask.any() else game_win_rate
+    early_pred = float(oof.loc[early_mask, "wp_pred"].mean()) if early_mask.any() else float("nan")
+    out: dict = {
+        "n_rows": int(len(oof)),
+        "n_games": int(oof["game_id"].nunique()),
+        "n_series": int(oof["series_id"].nunique()),
+        "features": list(bundle["features"]),
+        "early_game_t_le_60s": {
+            "n_rows": int(early_mask.sum()),
+            "mean_pred_blue_wp": early_pred,
+            "actual_blue_win_rate_rows": early_row_win_rate,
+            "actual_blue_win_rate_games": game_win_rate,
+            "abs_error_vs_games": abs(early_pred - game_win_rate),
+        },
+        "models": {},
+    }
     cals = {}
     for name, col in [("lightgbm_calibrated", "wp_pred"), ("lightgbm_uncalibrated", "wp_raw"),
                       ("logistic_gold_diff", "wp_logistic_gold"),
@@ -175,8 +239,10 @@ def summarize(oof: pd.DataFrame, bundle: dict) -> dict:
         m["max_decile_abs_error"] = float(cal["abs_error"].max())
         m["max_quantile_decile_abs_error"] = float(cal[cal.kind == "quantile"]["abs_error"].max())
         m["max_uniform_decile_abs_error"] = float(cal[cal.kind == "uniform"]["abs_error"].max())
+        m["mean_pred_t_le_60s"] = float(p[early_mask].mean()) if early_mask.any() else float("nan")
         out["models"][name] = m
         cals[name] = cal
+    out["time_buckets"] = time_bucket_metrics(oof, "wp_pred")
     out["lightgbm_beats_gold_baseline_logloss"] = bool(
         out["models"]["lightgbm_calibrated"]["log_loss"]
         < out["models"]["logistic_gold_diff"]["log_loss"])
@@ -217,8 +283,14 @@ def plot_calibration(oof: pd.DataFrame, path: Path) -> None:
 
 
 def write_report(summary: dict, cals: dict, path: Path) -> None:
-    L = ["# WP model report (held-out out-of-fold, GroupKFold by game_id)", "",
-         f"Games: {summary['n_games']}, rows: {summary['n_rows']}", "",
+    eg = summary["early_game_t_le_60s"]
+    L = ["# WP model report (held-out out-of-fold, GroupKFold by series_id)", "",
+         f"Series: {summary['n_series']}, Games: {summary['n_games']}, rows: {summary['n_rows']}, "
+         f"features: {len(summary['features'])}", "",
+         "## Early-game prior check (t <= 60 s)", "",
+         f"- Mean predicted Blue WP (`t <= 60 s`): **{eg['mean_pred_blue_wp']:.4f}**",
+         f"- Actual Blue win rate (`t <= 60 s` rows): **{eg['actual_blue_win_rate_rows']:.4f}** "
+         f"(all games: **{eg['actual_blue_win_rate_games']:.4f}**, abs diff: **{eg['abs_error_vs_games']:.4f}**)", "",
          "## Metrics", "",
          "| model | log loss | Brier | ROC AUC | accuracy | max decile abs err (all) | quantile | uniform |",
          "|---|---|---|---|---|---|---|---|"]
@@ -227,7 +299,17 @@ def write_report(summary: dict, cals: dict, path: Path) -> None:
                  f"{m['accuracy']:.4f} | {m['max_decile_abs_error']:.4f} | "
                  f"{m['max_quantile_decile_abs_error']:.4f} | {m['max_uniform_decile_abs_error']:.4f} |")
     L += ["", f"LightGBM beats gold-diff logistic on log loss: **{summary['lightgbm_beats_gold_baseline_logloss']}**",
-          f"Calibrated LightGBM within ±3 pts in every decile: **{summary['calibration_within_3pts']}**", ""]
+          f"Calibrated LightGBM within ±3 pts in every decile: **{summary['calibration_within_3pts']}**", "",
+          "## Metrics by game-time bucket (LightGBM calibrated)", "",
+          "| bucket | rows | games | log loss | Brier | ROC AUC | accuracy | mean pred | actual win rate | max decile err |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
+    for b in summary.get("time_buckets", []):
+        L.append(
+            f"| {b['bucket']} | {b['n_rows']} | {b['n_games']} | {b['log_loss']:.4f} | {b['brier']:.4f} | "
+            f"{b['roc_auc']:.4f} | {b['accuracy']:.4f} | {b['mean_pred']:.4f} | {b['actual_win_rate']:.4f} | "
+            f"{b['max_decile_abs_error']:.4f} |"
+        )
+    L.append("")
     for n in ["lightgbm_calibrated", "logistic_gold_diff"]:
         L += [f"## Calibration per decile: {n}", "",
               "| kind | decile | count | mean_pred | win_rate | abs_error |", "|---|---|---|---|---|---|"]
@@ -241,14 +323,14 @@ def write_report(summary: dict, cals: dict, path: Path) -> None:
     L += ["", "## Feature importance (mean normalised gain)", "", "| feature | gain share |", "|---|---|"]
     for k, v in summary["feature_importance_gain"].items():
         L.append(f"| {k} | {v:.4f} |")
-    L += ["", "Results are associations on held-out games, not causal claims."]
+    L += ["", "Results are associations on held-out series, not causal claims."]
     path.write_text("\n".join(L), encoding="utf-8")
 
 
 def run(df: pd.DataFrame, out_dir: Path = OUT_DIR, n_splits: int = 5,
-        params: dict | None = None) -> dict:
+        params: dict | None = None, features: list[str] | None = None) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
-    oof, bundle = cross_validate(df, n_splits=n_splits, params=params)
+    oof, bundle = cross_validate(df, n_splits=n_splits, params=params, features=features)
     summary, cals = summarize(oof, bundle)
     oof.drop(columns=["fold"]).assign(fold=oof["fold"]).to_parquet(out_dir / "oof_predictions.parquet")
     pd.concat([c.assign(model=n) for n, c in cals.items()]).to_csv(
