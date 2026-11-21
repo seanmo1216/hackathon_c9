@@ -25,6 +25,7 @@ from src.label_agreement import (
     REVIEW_DIR,
     VALID_RULE_VERDICTS,
     VALID_WINDOW_LABELS,
+    build_nonfight_rule_examples,
     compute_label_agreement,
     detect_network_urls,
     get_or_assign_labeller_queue,
@@ -38,14 +39,33 @@ from src.label_agreement import (
 
 
 def load_rules_for_review(artifacts_dir: Path = ARTIFACTS_DIR) -> list[dict[str, Any]]:
-    """Load the 12 drafted rules from candidate_patterns.json with plain-English names, n, 60s value, and 3 clips."""
+    """Load the 12 drafted rules from candidate_patterns.json with plain-English names, n, 60s value, and 3 clips.
+    Clips come from `review/rule_examples_nonfight.json` (fight-context windows skipped, built on first use);
+    `examples_note` is set when a rule has no non-fight example and the raw ones are shown instead."""
     cand_path = artifacts_dir / "discovery" / "candidate_patterns.json"
+    nf_path = artifacts_dir / "review" / "rule_examples_nonfight.json"
+    nonfight: dict[str, Any] = {}
+    if cand_path.exists():
+        try:
+            if not nf_path.exists():
+                build_nonfight_rule_examples(out_path=nf_path)
+            nonfight = json.loads(nf_path.read_text(encoding="utf-8"))
+        except Exception:
+            nonfight = {}
     items: list[dict[str, Any]] = []
     if cand_path.exists():
         raw = json.loads(cand_path.read_text(encoding="utf-8"))
         for r in raw:
             pid = str(r.get("pattern_id", ""))
             meta = PATTERN_PLAIN_TITLES.get(pid, {})
+            nf = nonfight.get(pid, {}).get("examples", [])
+            note = ""
+            if nf:
+                examples = nf[:3]
+            else:
+                examples = list(r.get("examples", []))[:3]
+                note = ("No non-fight example found for this rule; clips below may be fights."
+                        if nonfight else "Fight filter unavailable; clips below may be fights.")
             items.append({
                 "pattern_id": pid,
                 "plain_name": meta.get("title") or str(r.get("description", pid)),
@@ -56,14 +76,15 @@ def load_rules_for_review(artifacts_dir: Path = ARTIFACTS_DIR) -> list[dict[str,
                 "mean_value_60s_pts": round(float(r.get("mean_value_60s_pts", 0.0)), 2),
                 "ci_60s_low_pts": round(float(r.get("ci_60s_low_pts", 0.0)), 2),
                 "ci_60s_high_pts": round(float(r.get("ci_60s_high_pts", 0.0)), 2),
-                "examples": list(r.get("examples", []))[:3],
+                "examples": examples,
+                "examples_note": note,
             })
     items.sort(key=lambda x: x["mean_value_60s_pts"])
     return items
 
 
 def _keyboard_shortcuts_html() -> str:
-    """Bind keyboard shortcuts 1 / 2 / 3 / S (when not focused in an input/textarea) to the 4 label buttons."""
+    """Bind keyboard shortcuts 1 / 2 / 3 / 4 / S (when not focused in an input/textarea) to the 5 label buttons."""
     return """<script>
 (function() {
   const doc = window.parent ? window.parent.document : document;
@@ -77,6 +98,7 @@ def _keyboard_shortcuts_html() -> str:
     if (key === "1") targetText = "1 \u2014 Mistake";
     else if (key === "2") targetText = "2 \u2014 Fine";
     else if (key === "3") targetText = "3 \u2014 Good play";
+    else if (key === "4") targetText = "4 \u2014 Not macro (fight)";
     else if (key === "S") targetText = "S \u2014 Skip";
     if (!targetText) return;
     const buttons = doc.querySelectorAll("button");
@@ -182,12 +204,12 @@ def render_labelling_page(review_dir: Path | None = None) -> None:
                 f"**{pname}** (`{role}` **{champ}**, {side} — {tname}) | Window `{fmt_time(t0)}–{fmt_time(t1)}`"
             )
             note_val = st.text_input(
-                "Optional note for this clip (press 1 / 2 / 3 / S or click a button below)",
+                "Optional note for this clip (press 1 / 2 / 3 / 4 / S or click a button below)",
                 value="",
                 key=f"note_{active_name}_{wid}",
             )
 
-            b1, b2, b3, b4 = st.columns(4)
+            b1, b2, b3, b4, b5 = st.columns(5)
             clicked_label: str | None = None
             if b1.button("1 — Mistake", key=f"btn_mistake_{wid}", use_container_width=True, type="primary"):
                 clicked_label = "Mistake"
@@ -195,7 +217,9 @@ def render_labelling_page(review_dir: Path | None = None) -> None:
                 clicked_label = "Fine"
             if b3.button("3 — Good play", key=f"btn_good_{wid}", use_container_width=True):
                 clicked_label = "Good play"
-            if b4.button("S — Skip", key=f"btn_skip_{wid}", use_container_width=True):
+            if b4.button("4 — Not macro (fight)", key=f"btn_fight_{wid}", use_container_width=True):
+                clicked_label = "Not macro (fight)"
+            if b5.button("S — Skip", key=f"btn_skip_{wid}", use_container_width=True):
                 clicked_label = "Skip"
 
             if clicked_label is not None:
@@ -223,7 +247,7 @@ def render_labelling_page(review_dir: Path | None = None) -> None:
                     auto_play=True,
                 )
                 html_comp = build_replay_component_html(payload) + _keyboard_shortcuts_html()
-                components.html(html_comp, height=1260, scrolling=False)
+                components.html(html_comp, height=1500, scrolling=False)
 
     with tab_rules:
         st.markdown("#### Review the 12 Drafted Rules in `docs/behaviours.md`")
@@ -253,6 +277,8 @@ def render_labelling_page(review_dir: Path | None = None) -> None:
                     f"- **Instances:** `{r['n_windows']:,}` windows across `{r['n_games']:,}` games | "
                     f"**Mean 60 s WP Change:** `{r['mean_value_60s_pts']:+.2f}` WP pts (`95% CI [{r['ci_60s_low_pts']:+.2f}, {r['ci_60s_high_pts']:+.2f}]`)"
                 )
+                if r["examples_note"]:
+                    st.caption(r["examples_note"])
                 if r["examples"]:
                     ex_lines = []
                     for i, ex in enumerate(r["examples"], 1):

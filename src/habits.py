@@ -16,6 +16,7 @@ from scipy import stats
 
 from src.config import ARTIFACTS_DIR, get_data_dir
 from src.detectors import ACTIONS_PATH, TOP_6_BEHAVIOUR_DETECTORS
+from src.fight_context import fight_context_mask
 from src.window_features import WINDOW_FEATURES_PATH
 
 HABITS_JSON_PATH = ARTIFACTS_DIR / "habits.json"
@@ -87,6 +88,18 @@ def fit_pymc_hierarchical_shrinkage(
     return post_mean, post_sd, mu_hat, tau_hat
 
 
+def eligible_windows(wf_df: pd.DataFrame) -> pd.DataFrame:
+    """Macro-only exposure windows (alive, known position, labelled, not fight context)."""
+    mask = (
+        wf_df["alive"].astype(bool)
+        & (~wf_df["position_unknown"].astype(bool))
+        & wf_df["delta_wp_30s"].notna()
+    )
+    el = wf_df.loc[mask]
+    # Macro-only denominator, matching the detectors (src.detectors.drop_fight_context)
+    return el.loc[~fight_context_mask(el).to_numpy(dtype=bool)]
+
+
 def compute_player_exposure(wf_df: pd.DataFrame) -> pd.DataFrame:
     """Compute each player's total active on-map windows, games played, primary role, and team."""
     if "team_name" not in wf_df.columns:
@@ -107,12 +120,8 @@ def compute_player_exposure(wf_df: pd.DataFrame) -> pd.DataFrame:
             wf_df["team_name"] = wf_df["team_id"].astype(str).map(lambda x: team_map.get(x, x))
         else:
             wf_df["team_name"] = ""
-    mask = (
-        wf_df["alive"].astype(bool)
-        & (~wf_df["position_unknown"].astype(bool))
-        & wf_df["delta_wp_30s"].notna()
-    )
-    el = wf_df.loc[mask, ["player_id", "player_name", "team_id", "team_name", "role", "game_id", "series_id"]].copy()
+    el = eligible_windows(wf_df)
+    el = el[["player_id", "player_name", "team_id", "team_name", "role", "game_id", "series_id"]].copy()
     el["player_name"] = el["player_name"].astype(str).str.strip()
 
     # Mode role and latest team per player
@@ -329,38 +338,120 @@ def compute_habits_for_dataset(
         ["flagged", "habit_cost_score_pts", "n"], ascending=[False, False, False]
     ).reset_index(drop=True)
 
-    # Team-level habits for rare/team behaviours
-    team_records: list[dict[str, Any]] = []
-    for (atype, tid, tname), grp in actions_df.groupby(["action_type", "team_id", "team_name"], sort=False):
-        n_t = int(len(grp))
-        if n_t < 15:
+    team_records = compute_team_habits(wf_df, actions_df, min_test_n, power_min_n)
+    return rec_df.to_dict(orient="records"), team_records
+
+
+def compute_team_habits(
+    wf_df: pd.DataFrame,
+    actions_df: pd.DataFrame,
+    min_test_n: int = MIN_TEST_N,
+    power_min_n: int = POWER_MIN_N,
+) -> list[dict[str, Any]]:
+    """Per-(team, behaviour) habit test, mirroring the player cells but against the league rate.
+
+    Exposure = macro-only eligible windows of the team (team_id on each window, so transfers are
+    attributed to the team the player was on). Frequency: one-sided Poisson vs league rate.
+    Value: one-sided t-test < 0, Normal-Normal shrinkage per behaviour across teams, BH across all
+    team cells with n >= min_test_n (separate from player cells).
+    """
+    if actions_df.empty:
+        return []
+    el_w = eligible_windows(wf_df)
+    team_win = el_w.groupby(el_w["team_id"].astype(str)).size().to_dict()
+    league_win = max(1, sum(team_win.values()))
+    beh_n = actions_df.groupby("action_type")["t"].count().to_dict()
+    beh_stats = {
+        str(a): max(float(g["value_60s_pts"].std(ddof=1)), 2.0) for a, g in actions_df.groupby("action_type")
+    }
+    recs: list[dict[str, Any]] = []
+    for (atype, tid), grp in actions_df.groupby([actions_df["action_type"], actions_df["team_id"].astype(str)], sort=False):
+        tot_win = int(team_win.get(tid, 0))
+        if tot_win == 0:
             continue
+        n = int(len(grp))
+        league_rate = beh_n[atype] / league_win
+        expected_n = tot_win * league_rate
         v60 = grp["value_60s_pts"].dropna().to_numpy(dtype=float)
         v15 = grp["value_15s_pts"].dropna().to_numpy(dtype=float)
         vobj = grp["value_obj_pts"].dropna().to_numpy(dtype=float)
-        m60 = float(np.mean(v60))
-        se60 = float(np.std(v60, ddof=1)) / math.sqrt(max(1, len(v60)))
-        team_records.append({
-            "team_id": str(tid),
-            "team_name": str(tname),
+        m60 = float(np.mean(v60)) if len(v60) else 0.0
+        sd60 = float(np.std(v60, ddof=1)) if len(v60) > 5 else beh_stats[atype]
+        se60 = max(sd60, 0.5 * beh_stats[atype]) / math.sqrt(max(1, len(v60)))
+        recs.append({
+            "team_id": tid,
+            "team_name": str(grp["team_name"].iloc[-1]),
             "action_type": str(atype),
             "action_name": str(grp["action_name"].iloc[0]),
-            "n": n_t,
+            "n": n,
             "n_games": int(grp["game_id"].nunique()),
+            "team_total_windows": tot_win,
+            "rate_per_100_windows": round(100.0 * n / tot_win, 4),
+            "league_rate_per_100_windows": round(100.0 * league_rate, 4),
+            "freq_ratio_vs_league": round((n / tot_win) / max(league_rate, 1e-9), 3),
+            "expected_n_at_league_avg": round(expected_n, 2),
+            "p_value_freq_vs_league": float(stats.poisson.sf(n - 1, max(expected_n, 1e-6))),
             "mean_value_60s_pts": round(m60, 3),
+            "se_60s_pts": round(se60, 4),
             "ci_60s_low_pts": round(m60 - 1.96 * se60, 3),
             "ci_60s_high_pts": round(m60 + 1.96 * se60, 3),
-            "mean_value_15s_pts": round(float(np.mean(v15)), 3),
-            "mean_value_obj_pts": round(float(np.mean(vobj)), 3),
+            "mean_value_15s_pts": round(float(np.mean(v15)) if len(v15) else 0.0, 3),
+            "mean_value_obj_pts": round(float(np.mean(vobj)) if len(vobj) else 0.0, 3),
+            "p_value_60s": float(stats.t.cdf(m60 / se60, df=max(1, len(v60) - 1))),
         })
-    team_records.sort(key=lambda r: (r["mean_value_60s_pts"], -r["n"]))
-    return rec_df.to_dict(orient="records"), team_records
+    if not recs:
+        return []
+    df = pd.DataFrame(recs)
+    df["shrunk_mean_60s_pts"] = df["mean_value_60s_pts"]
+    df["shrunk_sd_60s_pts"] = df["se_60s_pts"]
+    df["prob_negative_60s"] = 0.5
+    for atype, idx in df.groupby("action_type", sort=False).groups.items():
+        sub = df.loc[idx]
+        pm_, ps_, _, _ = fit_pymc_hierarchical_shrinkage(
+            sub["mean_value_60s_pts"].to_numpy(dtype=float), sub["se_60s_pts"].to_numpy(dtype=float),
+            prior_mu=float(actions_df.loc[actions_df["action_type"] == atype, "value_60s_pts"].mean()),
+        )
+        df.loc[idx, "shrunk_mean_60s_pts"] = np.round(pm_, 3)
+        df.loc[idx, "shrunk_sd_60s_pts"] = np.round(ps_, 3)
+        df.loc[idx, "prob_negative_60s"] = np.round(stats.norm.cdf(0.0, loc=pm_, scale=ps_), 4)
+    df["shrunk_ci_low_pts"] = np.round(df["shrunk_mean_60s_pts"] - 1.96 * df["shrunk_sd_60s_pts"], 3)
+    df["shrunk_ci_high_pts"] = np.round(df["shrunk_mean_60s_pts"] + 1.96 * df["shrunk_sd_60s_pts"], 3)
+    df["q_value_bh"] = 1.0
+    df["q_value_freq_bh"] = 1.0
+    el = df["n"] >= min_test_n
+    if el.any():
+        df.loc[el, "q_value_bh"] = np.round(benjamini_hochberg(df.loc[el, "p_value_60s"].to_numpy()), 5)
+        df.loc[el, "q_value_freq_bh"] = np.round(benjamini_hochberg(df.loc[el, "p_value_freq_vs_league"].to_numpy()), 5)
+    df["flagged"] = (
+        (df["n"] >= power_min_n)
+        & (df["mean_value_60s_pts"] < -0.35)
+        & (df["shrunk_mean_60s_pts"] < -0.35)
+        & (df["freq_ratio_vs_league"] >= 1.10)
+        & ((df["q_value_bh"] <= FDR_ALPHA) | ((df["q_value_freq_bh"] <= 0.05) & (df["prob_negative_60s"] >= 0.90)))
+    )
+    df["habit_cost_score_pts"] = np.round(-df["shrunk_mean_60s_pts"] * df["n"], 2)
+    df = df.sort_values(["flagged", "habit_cost_score_pts"], ascending=[False, False]).reset_index(drop=True)
+    return df.to_dict(orient="records")
+
+
+def _team_split_stats(wf_s: pd.DataFrame, act_s: pd.DataFrame) -> dict[tuple[str, str], tuple[int, float, float]]:
+    """(team, behaviour) -> (n, freq ratio vs league, mean 60 s value) within one split."""
+    el = eligible_windows(wf_s)
+    tw = el.groupby(el["team_id"].astype(str)).size().to_dict()
+    lw = max(1, sum(tw.values()))
+    bn = act_s.groupby("action_type")["t"].count().to_dict()
+    out = {}
+    for (a, t), g in act_s.groupby([act_s["action_type"], act_s["team_id"].astype(str)]):
+        if tw.get(t):
+            out[(t, str(a))] = (len(g), (len(g) / tw[t]) / (bn[a] / lw), float(g["value_60s_pts"].mean()))
+    return out
 
 
 def evaluate_split_replication(
     wf_df: pd.DataFrame,
     actions_df: pd.DataFrame,
     full_habits: list[dict[str, Any]],
+    team_habits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Task 4.8: Check replication of flagged habits and behaviour values across:
     1. Odd vs Even series_id split
@@ -456,8 +547,21 @@ def evaluate_split_replication(
                 "value_replicated": v_ok,
             })
 
+        # Team-level replication of flagged team habits (n >= 5 in both splits)
+        ts_a, ts_b = _team_split_stats(wf_a, act_a), _team_split_stats(wf_b, act_b)
+        t_ok = t_both = 0
+        for h in (team_habits or []):
+            if not h.get("flagged"):
+                continue
+            k = (str(h["team_id"]), h["action_type"])
+            if k in ts_a and k in ts_b and ts_a[k][0] >= 5 and ts_b[k][0] >= 5:
+                t_both += 1
+                t_ok += int(ts_a[k][1] > 1 and ts_b[k][1] > 1 and ts_a[k][2] < 0 and ts_b[k][2] < 0)
+
         return {
             "split_name": name,
+            "n_flagged_team_habits_tested_in_both_splits": t_both,
+            "team_joint_replication_rate": round(t_ok / max(1, t_both), 4),
             "n_series_a": len(set_a),
             "n_series_b": len(set_b),
             "behaviour_replication_rate": float(sum(1 for b in beh_rep if b["both_negative"]) / max(1, len(beh_rep))),
@@ -487,7 +591,7 @@ def run_habits(
 
     habits, team_habits = compute_habits_for_dataset(wf_df, actions_df)
     flagged = [h for h in habits if h["flagged"]]
-    rep = evaluate_split_replication(wf_df, actions_df, habits)
+    rep = evaluate_split_replication(wf_df, actions_df, habits, team_habits)
 
     payload = {
         "primary_horizon": "value_60s_pts",
@@ -500,6 +604,8 @@ def run_habits(
         "min_n_among_flagged": min((h["n"] for h in flagged), default=0),
         "flagged_habits": flagged,
         "all_player_habits": habits,
+        "n_team_cells_tested_n_ge_15": sum(1 for h in team_habits if h["n"] >= MIN_TEST_N),
+        "n_flagged_team_habits": sum(1 for h in team_habits if h["flagged"]),
         "team_habits": team_habits,
         "replication": rep,
     }
@@ -521,6 +627,12 @@ if __name__ == "__main__":
     ]
     print("\nTop 15 flagged habits:")
     print(top15.to_string(index=False))
+    print(f"\nTeam cells n>=15: {payload['n_team_cells_tested_n_ge_15']}; flagged team habits: {payload['n_flagged_team_habits']}")
+    tf = pd.DataFrame(payload["team_habits"])
+    tf = tf[tf["flagged"]].head(10)
+    if len(tf):
+        print(tf[["team_name", "action_type", "n", "freq_ratio_vs_league", "mean_value_60s_pts",
+                  "shrunk_mean_60s_pts", "q_value_bh"]].to_string(index=False))
     print("\nReplication summary:")
     for k, v in rep.items():
         print(

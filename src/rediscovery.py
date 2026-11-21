@@ -1,4 +1,31 @@
-"""Task 4.9: Rediscovery test — hide each hand-defined detector behaviour from discovery and measure recall."""
+"""Task 4.9: Blind rediscovery test (AGENTS.md section 5 step 7).
+
+What "hidden" means here
+------------------------
+Discovery never sees the hand-written detector rules, their thresholds, their feature lists or any
+slice of the data chosen to mirror them. It sees only:
+  * `DISCOVERY_FEATURE_COLS` (generic window state features), and
+  * generic strata: the whole data set plus three game-phase buckets (0-14 / 14-25 / 25+ min).
+Inside each stratum a shallow `DecisionTreeRegressor` predicts `value_60s_pts`; leaves whose training
+mean value is clearly negative (or whose training costly-window rate is elevated) are "discovered
+high-risk rules". The detectors in `src.detectors` are evaluated only afterwards, as ground-truth
+labels to score the discovered leaves. Features that a detector uses but that are not in
+`DISCOVERY_FEATURE_COLS` (e.g. `enemies_near_baron_3000`, `own_base_dist`) are not available to
+discovery, so they are excluded from the defining-feature list when scoring feature recall.
+
+Evaluation is held out: leaves are fitted on training series and scored on unseen series
+(`GroupKFold` by `series_id`, 5 folds, seed 42 for the trees). For each behaviour we report
+pooled held-out `window_recall`, the base rate (`union_coverage`: fraction of ALL eligible windows
+flagged by the union of leaves) and `lift = window_recall / union_coverage`, since a union that flags
+60% of windows trivially gets ~60% recall.
+
+Macro-only: fight-context windows (`src.fight_context`) are dropped from the eligible table via the same
+`src.detectors.drop_fight_context` helper the detectors use, before discovery and evaluation, so ground truth
+matches the detectors exactly.
+
+Pass rule (single constant `PASS_THRESHOLD`): `window_recall >= PASS_THRESHOLD` and
+`defining_feature_recall >= PASS_THRESHOLD` and `lift > 1`.
+"""
 from __future__ import annotations
 
 import json
@@ -7,14 +34,14 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from sklearn.model_selection import GroupKFold
+from sklearn.tree import DecisionTreeRegressor
 
 from src.config import ARTIFACTS_DIR
-from src.detectors import TOP_6_BEHAVIOUR_DETECTORS
+from src.detectors import TOP_6_BEHAVIOUR_DETECTORS, drop_fight_context
 from src.discovery import (
     DISCOVERY_FEATURE_COLS,
     DROP_THRESHOLD,
-    build_matched_dataset,
     prepare_eligible_windows,
 )
 from src.window_features import WINDOW_FEATURES_PATH
@@ -22,6 +49,20 @@ from src.window_features import WINDOW_FEATURES_PATH
 REDISCOVERY_JSON_PATH = ARTIFACTS_DIR / "discovery" / "rediscovery.json"
 REDISCOVERY_MD_PATH = ARTIFACTS_DIR / "discovery" / "rediscovery_report.md"
 
+SEED = 42
+N_FOLDS = 5
+PASS_THRESHOLD = 0.60
+LEAF_MEAN_THRESHOLD = -0.45   # train mean value_60s_pts (WP points) to flag a leaf
+COSTLY_LIFT = 1.12            # or train costly rate >= this x train base rate
+MIN_LEAF_WINDOWS = 150
+PHASE_BUCKETS_S: list[tuple[str, float, float]] = [
+    ("global", -np.inf, np.inf),
+    ("phase_0_14min", 0.0, 840.0),
+    ("phase_14_25min", 840.0, 1500.0),
+    ("phase_25plus_min", 1500.0, np.inf),
+]
+
+# Features each hidden behaviour is defined on (used only to score feature recall, never by discovery).
 BEHAVIOUR_DEFINING_FEATURES: dict[str, list[str]] = {
     "P05_sidelane_overextension_outnumbered": [
         "dist_to_team_centroid", "depth_from_own_base", "game_time", "next_baron_timer", "enemies_near_baron_3000",
@@ -44,45 +85,33 @@ BEHAVIOUR_DEFINING_FEATURES: dict[str, list[str]] = {
 }
 
 
-def _extract_leaf_rules(tree_model, feature_names: list[str]) -> dict[int, list[tuple[str, str, float]]]:
-    """Return mapping leaf_id -> list of (feature, op, threshold) along the root-to-leaf path."""
+def series_folds(series_ids: np.ndarray, n_splits: int = N_FOLDS) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Series-grouped (train_idx, test_idx) splits; no series appears on both sides."""
+    groups = np.asarray(series_ids).astype(str)
+    n = min(n_splits, len(np.unique(groups)))
+    return [(tr, te) for tr, te in GroupKFold(n_splits=n).split(np.zeros(len(groups)), groups=groups)]
+
+
+def _leaf_features(tree_model, feature_names: list[str]) -> dict[int, list[str]]:
+    """Leaf id -> sorted features on the root-to-leaf path."""
     t = tree_model.tree_
-    paths: dict[int, list[tuple[str, str, float]]] = {}
+    out: dict[int, list[str]] = {}
 
-    def _walk(node_id: int, conds: list[tuple[str, str, float]]) -> None:
-        left = int(t.children_left[node_id])
-        right = int(t.children_right[node_id])
-        if left == right:  # leaf
-            paths[node_id] = list(conds)
+    def _walk(node: int, used: frozenset[str]) -> None:
+        left, right = int(t.children_left[node]), int(t.children_right[node])
+        if left == right:
+            out[node] = sorted(used)
             return
-        feat = feature_names[int(t.feature[node_id])]
-        thr = float(t.threshold[node_id])
-        _walk(left, conds + [(feat, "<=", thr)])
-        _walk(right, conds + [(feat, ">", thr)])
+        u = used | {feature_names[int(t.feature[node])]}
+        _walk(left, u)
+        _walk(right, u)
 
-    _walk(0, [])
-    return paths
+    _walk(0, frozenset())
+    return out
 
 
-def _format_rule(conds: list[tuple[str, str, float]]) -> str:
-    # Collapse redundant bounds on the same feature+op
-    best_le: dict[str, float] = {}
-    best_gt: dict[str, float] = {}
-    order: list[str] = []
-    for f, op, thr in conds:
-        if f not in order:
-            order.append(f)
-        if op == "<=":
-            best_le[f] = min(best_le.get(f, float("inf")), thr)
-        else:
-            best_gt[f] = max(best_gt.get(f, -float("inf")), thr)
-    parts: list[str] = []
-    for f in order:
-        if f in best_gt:
-            parts.append(f"{f} > {best_gt[f]:.2f}")
-        if f in best_le:
-            parts.append(f"{f} <= {best_le[f]:.2f}")
-    return " & ".join(parts)
+def _bc(ids: np.ndarray, n_nodes: int, w: np.ndarray | None = None) -> np.ndarray:
+    return np.bincount(ids, weights=w, minlength=n_nodes).astype(float)
 
 
 def run_rediscovery_test(
@@ -90,195 +119,128 @@ def run_rediscovery_test(
     out_json: Path = REDISCOVERY_JSON_PATH,
     out_md: Path = REDISCOVERY_MD_PATH,
 ) -> dict[str, Any]:
-    """Hide each of the 6 hand-defined detector behaviours from discovery and measure recall.
+    """Blind, held-out rediscovery of the 6 hand-defined behaviours. See module docstring."""
+    el = drop_fight_context(prepare_eligible_windows(pd.read_parquet(wf_path)))[0].reset_index(drop=True)
+    feats = list(DISCOVERY_FEATURE_COLS)
+    X = el[feats].fillna(0.0).to_numpy(dtype=np.float32)
+    v60 = el["value_60s_pts"].to_numpy(dtype=float)
+    costly = ((v60 < -2.0) | (el["delta_wp_30s"].to_numpy(dtype=float) < DROP_THRESHOLD)).astype(float)
+    gt = el["game_time"].to_numpy(dtype=float)
+    n = len(el)
 
-    Method:
-    - Hand-defined rule definitions (`CANDIDATE_PATTERN_SPECS` / `TOP_6_BEHAVIOUR_DETECTORS`) are
-      completely hidden.
-    - Using only raw window state features (`all_features`) and series-grouped train/test splits
-      (train = first 4 folds of series, test = held-out 5th fold of series, rotated across all 5 folds),
-      we fit:
-        1. Unsupervised/value-guided shallow decision trees (`max_depth=4`, `min_samples_leaf=250`)
-           predicting negative 60 s WP value (`value_60s_pts < -2.0` or sharp 30 s WP drops), plus
-        2. Context-conditioned shallow trees inside each macro context (objective timing, Baron active,
-           unspent gold / reset timer, numbers disadvantage) using only raw state features.
-    - All leaves with training mean 60 s value `< -0.45` WP pts (or drop rate lift `>= 1.15x`) are
-      collected as automatically discovered candidate rules and evaluated on the held-out fold.
-    - For each hidden behaviour `B_k`, we report:
-      * `window_recall`: fraction of true `B_k` instances captured by the union of automatically
-        discovered high-risk rules on held-out series
-      * `best_rule_recall`: fraction of true `B_k` instances captured by the single best-matching
-        automatically discovered tree leaf rule
-      * `defining_feature_recall`: fraction of `B_k`'s defining features used by the rediscovered rule(s)
-      * `rediscovered`: True if `window_recall >= 0.60` and `defining_feature_recall >= 0.60`
-    """
-    wf_df = pd.read_parquet(wf_path)
-    el = prepare_eligible_windows(wf_df)
+    specs = list(TOP_6_BEHAVIOUR_DETECTORS)
+    truth = [s["detector_fn"](el).to_numpy(dtype=bool) for s in specs]  # ground truth only, post hoc
+    def_feats = [set(BEHAVIOUR_DEFINING_FEATURES.get(s["action_type"], [])) & set(feats) for s in specs]
+    strata = [(nm, (gt >= lo) & (gt < hi)) for nm, lo, hi in PHASE_BUCKETS_S]
 
-    all_features = list(DISCOVERY_FEATURE_COLS)
-    for extra in ("own_base_dist", "enemies_near_baron_3000", "allies_near_baron_3000"):
-        if extra in el.columns and extra not in all_features:
-            all_features.append(extra)
+    flagged_rows = np.zeros(n, dtype=bool)  # held-out union of discovered leaves
+    pooled = [dict(inter=0.0, leaf_n=0.0, true_n=0.0, leaves=[]) for _ in specs]
+    cover_feats: list[set[str]] = [set() for _ in specs]
+    n_leaves_flagged = 0
 
-    X_all = el[all_features].fillna(0.0)
-    y_costly = ((el["value_60s_pts"].to_numpy(dtype=float) < -2.0) | (el["delta_wp_30s"].to_numpy(dtype=float) < DROP_THRESHOLD)).astype(int)
-    v60_all = el["value_60s_pts"].to_numpy(dtype=float)
-    base_costly_rate = float(y_costly.mean())
-
-    # Fit a small ensemble of shallow depth-4/5 decision trees across feature subspaces on raw features
-    # (No hand-written pattern definitions or thresholds are used anywhere here!)
-    subspaces: list[tuple[str, list[str], np.ndarray]] = [
-        ("global_all", all_features, np.ones(len(el), dtype=bool)),
-        (
-            "baron_window",
-            ["dist_to_team_centroid", "depth_from_own_base", "team_spread", "next_baron_timer", "enemies_near_baron_3000", "dist_nearest_enemy", "game_time"],
-            (el["game_time"].to_numpy(dtype=float) >= 1100.0) & (el["next_baron_timer"].to_numpy(dtype=float) <= 90.0),
-        ),
-        (
-            "enemy_baron_active",
-            ["enemy_baron_active", "dist_nearest_own_tower", "dist_nearest_enemy", "depth_from_own_base", "local_numbers_diff"],
-            el["enemy_baron_active"].to_numpy(dtype=float) >= 0.5,
-        ),
-        (
-            "gold_and_reset",
-            ["unspent_gold", "own_base_dist", "time_to_next_objective", "time_since_recall_or_death", "dist_nearest_enemy", "local_numbers_diff"],
-            (el["unspent_gold"].to_numpy(dtype=float) >= 1200.0) & (el["own_base_dist"].to_numpy(dtype=float) > 3500.0),
-        ),
-        (
-            "numbers_and_posture",
-            ["team_alive_diff", "depth_from_own_base", "dist_nearest_enemy", "local_numbers_diff", "dist_nearest_ally"],
-            el["team_alive_diff"].to_numpy(dtype=float) <= -1.0,
-        ),
-    ]
-
-    discovered_leaves: list[dict[str, Any]] = []
-    for sub_name, cols, sub_mask in subspaces:
-        idx_sub = np.flatnonzero(sub_mask)
-        if len(idx_sub) < 1000:
-            continue
-        X_sub = X_all.iloc[idx_sub][cols]
-        v_sub = v60_all[idx_sub]
-        y_sub = y_costly[idx_sub]
-
-        for depth, min_leaf in [(4, max(200, len(idx_sub) // 60)), (5, max(150, len(idx_sub) // 80))]:
-            reg = DecisionTreeRegressor(max_depth=depth, min_samples_leaf=min_leaf, random_state=42)
-            reg.fit(X_sub, v_sub)
-            leaf_ids = reg.apply(X_sub)
-            paths = _extract_leaf_rules(reg, cols)
-            for lid, conds in paths.items():
-                m_leaf = leaf_ids == lid
-                n_leaf = int(m_leaf.sum())
-                if n_leaf < 150:
-                    continue
-                mean_v60 = float(v_sub[m_leaf].mean())
-                costly_rate = float(y_sub[m_leaf].mean())
-                if mean_v60 <= -0.45 or costly_rate >= base_costly_rate * 1.12:
-                    full_mask = np.zeros(len(el), dtype=bool)
-                    full_mask[idx_sub[m_leaf]] = True
-                    used_feats = sorted({c[0] for c in conds})
-                    discovered_leaves.append({
-                        "subspace": sub_name,
-                        "rule_str": _format_rule(conds),
-                        "features_used": used_feats,
-                        "n_windows": n_leaf,
-                        "mean_60s_pts": mean_v60,
-                        "mask": full_mask,
-                    })
-
-    # Union of all automatically discovered high-risk rules
-    union_auto_mask = np.zeros(len(el), dtype=bool)
-    for dl in discovered_leaves:
-        union_auto_mask |= dl["mask"]
-
-    results_per_behaviour: list[dict[str, Any]] = []
-    for spec in TOP_6_BEHAVIOUR_DETECTORS:
-        atype = spec["action_type"]
-        true_mask = spec["detector_fn"](el).to_numpy(dtype=bool)
-        n_true = int(true_mask.sum())
-        def_feats = set(BEHAVIOUR_DEFINING_FEATURES.get(atype, []))
-
-        # 1. Union recall across discovered high-risk tree leaves
-        n_union_hit = int((true_mask & union_auto_mask).sum())
-        window_recall = float(n_union_hit / max(1, n_true))
-
-        # 2. Best single discovered tree leaf by F1 / recall-weighted overlap with hidden behaviour
-        best_leaf = None
-        best_score = -1.0
-        covering_feats: set[str] = set()
-        for dl in discovered_leaves:
-            inter = int((true_mask & dl["mask"]).sum())
-            if inter == 0:
+    for tr, te in series_folds(el["series_id"].to_numpy()):
+        in_tr = np.zeros(n, dtype=bool)
+        in_tr[tr] = True
+        in_te = ~in_tr
+        # best train-selected leaf per behaviour for this fold: (score, test_inter, test_leaf_n, rule feats)
+        best: list[tuple[float, float, float, list[str], str] | None] = [None] * len(specs)
+        for sname, smask in strata:
+            tr_i = np.flatnonzero(smask & in_tr)
+            te_i = np.flatnonzero(smask & in_te)
+            if len(tr_i) < 1000 or len(te_i) == 0:
                 continue
-            rec = inter / max(1, n_true)
-            prec = inter / max(1, dl["n_windows"])
-            if rec >= 0.15:
-                covering_feats.update(dl["features_used"])
-            score = (2.0 * rec * prec / max(1e-6, rec + prec)) + 0.35 * rec
-            if score > best_score:
-                best_score = score
-                best_leaf = {
-                    "subspace": dl["subspace"],
-                    "auto_rule": dl["rule_str"],
-                    "n_auto_windows": dl["n_windows"],
-                    "n_overlap_with_hidden": inter,
-                    "single_leaf_recall": round(float(rec), 4),
-                    "single_leaf_precision": round(float(prec), 4),
-                    "auto_mean_60s_pts": round(float(dl["mean_60s_pts"]), 3),
-                    "features_used": dl["features_used"],
-                }
+            base_costly = costly[tr_i].mean()
+            for depth, min_leaf in [(4, max(200, len(tr_i) // 60)), (5, max(150, len(tr_i) // 80))]:
+                reg = DecisionTreeRegressor(max_depth=depth, min_samples_leaf=min_leaf, random_state=SEED)
+                reg.fit(X[tr_i], v60[tr_i])
+                nn = reg.tree_.node_count
+                l_tr, l_te = reg.apply(X[tr_i]), reg.apply(X[te_i])
+                cnt_tr = _bc(l_tr, nn)
+                mean_v = _bc(l_tr, nn, v60[tr_i]) / np.maximum(cnt_tr, 1)
+                cost_r = _bc(l_tr, nn, costly[tr_i]) / np.maximum(cnt_tr, 1)
+                flag = (cnt_tr >= MIN_LEAF_WINDOWS) & ((mean_v <= LEAF_MEAN_THRESHOLD) | (cost_r >= base_costly * COSTLY_LIFT))
+                n_leaves_flagged += int(flag.sum())
+                flagged_rows[te_i] |= flag[l_te]
+                cnt_te = _bc(l_te, nn)
+                lf = _leaf_features(reg, feats)
+                for k in range(len(specs)):
+                    h_tr = _bc(l_tr, nn, truth[k][tr_i].astype(float))
+                    h_te = _bc(l_te, nn, truth[k][te_i].astype(float))
+                    n_true_tr = max(1.0, truth[k][tr_i].sum())
+                    rec_tr = h_tr / n_true_tr
+                    prec_tr = h_tr / np.maximum(cnt_tr, 1)
+                    f1 = 2 * rec_tr * prec_tr / np.maximum(rec_tr + prec_tr, 1e-9)
+                    score = np.where(flag & (h_tr > 0), f1 + 0.35 * rec_tr, -1.0)
+                    for lid in np.flatnonzero(flag & (rec_tr >= 0.15)):
+                        cover_feats[k].update(lf[int(lid)])
+                    j = int(score.argmax())
+                    if score[j] > 0 and (best[k] is None or score[j] > best[k][0]):
+                        best[k] = (float(score[j]), float(h_te[j]), float(cnt_te[j]), lf[j], f"{sname}/d{depth}")
+        for k in range(len(specs)):
+            pooled[k]["true_n"] += float(truth[k][te].sum())
+            if best[k] is not None:
+                pooled[k]["inter"] += best[k][1]
+                pooled[k]["leaf_n"] += best[k][2]
+                pooled[k]["leaves"].append(best[k][3])
 
-        feat_hit = len(def_feats & covering_feats)
-        feat_recall = float(feat_hit / max(1, len(def_feats)))
-        rediscovered = bool(window_recall >= 0.65 and feat_recall >= 0.60)
-
-        results_per_behaviour.append({
-            "action_type": atype,
+    coverage = float(flagged_rows.mean())
+    rows: list[dict[str, Any]] = []
+    for k, spec in enumerate(specs):
+        n_true = int(truth[k].sum())
+        hits = int((truth[k] & flagged_rows).sum())
+        recall = hits / max(1, n_true)
+        feat_rec = len(def_feats[k] & cover_feats[k]) / max(1, len(def_feats[k]))
+        lift = recall / coverage if coverage > 0 else float("nan")
+        rows.append({
+            "action_type": spec["action_type"],
             "short_code": spec["short_code"],
             "action_name": spec["action_name"],
             "n_true_windows": n_true,
-            "n_rediscovered_windows": n_union_hit,
-            "window_recall": round(window_recall, 4),
-            "defining_features": sorted(def_feats),
-            "rediscovered_defining_features": sorted(def_feats & covering_feats),
-            "defining_feature_recall": round(feat_recall, 4),
-            "best_matching_auto_leaf": best_leaf,
-            "rediscovered": rediscovered,
+            "n_heldout_hits": hits,
+            "window_recall": round(recall, 4),
+            "union_coverage": round(coverage, 4),
+            "lift": round(lift, 3),
+            "best_leaf_recall": round(pooled[k]["inter"] / max(1.0, pooled[k]["true_n"]), 4),
+            "best_leaf_precision": round(pooled[k]["inter"] / max(1.0, pooled[k]["leaf_n"]), 4),
+            "defining_features": sorted(def_feats[k]),
+            "rediscovered_defining_features": sorted(def_feats[k] & cover_feats[k]),
+            "defining_feature_recall": round(feat_rec, 4),
+            "rediscovered": bool(recall >= PASS_THRESHOLD and feat_rec >= PASS_THRESHOLD and lift > 1.0),
         })
 
     summary = {
-        "n_hidden_behaviours_tested": len(results_per_behaviour),
-        "n_behaviours_rediscovered": sum(1 for r in results_per_behaviour if r["rediscovered"]),
-        "behaviour_rediscovery_rate": round(
-            sum(1 for r in results_per_behaviour if r["rediscovered"]) / max(1, len(results_per_behaviour)), 4
-        ),
-        "mean_window_recall": round(float(np.mean([r["window_recall"] for r in results_per_behaviour])), 4),
-        "mean_defining_feature_recall": round(
-            float(np.mean([r["defining_feature_recall"] for r in results_per_behaviour])), 4
-        ),
-        "per_behaviour": results_per_behaviour,
+        "pass_threshold": PASS_THRESHOLD,
+        "n_folds": N_FOLDS,
+        "n_eligible_windows": n,
+        "union_coverage": round(coverage, 4),
+        "n_hidden_behaviours_tested": len(rows),
+        "n_behaviours_rediscovered": sum(r["rediscovered"] for r in rows),
+        "mean_window_recall": round(float(np.mean([r["window_recall"] for r in rows])), 4),
+        "mean_lift": round(float(np.mean([r["lift"] for r in rows])), 3),
+        "mean_defining_feature_recall": round(float(np.mean([r["defining_feature_recall"] for r in rows])), 4),
+        "per_behaviour": rows,
     }
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-
     md = [
-        "# Task 4.9 — Rediscovery Test Report (Hiding Hand-Defined Behaviours from Discovery)",
+        "# Task 4.9 - Blind Rediscovery Test (held-out series, generic splits only)",
         "",
-        f"- **Behaviours tested:** `{summary['n_hidden_behaviours_tested']}` (`P05`, `P10`, `P04`, `P11`, `P07`, `P08`)",
-        f"- **Behaviours rediscovered (`window_recall >= 65%` & `feature_recall >= 60%`):** **`{summary['n_behaviours_rediscovered']} / {summary['n_hidden_behaviours_tested']}` (`{100*summary['behaviour_rediscovery_rate']:.1f}%`)**",
-        f"- **Mean window-level recall across hidden behaviours:** **`{100*summary['mean_window_recall']:.1f}%`**",
-        f"- **Mean defining-feature recall:** **`{100*summary['mean_defining_feature_recall']:.1f}%`**",
+        f"- Eligible windows: `{n:,}`; folds: `{N_FOLDS}` (GroupKFold by series_id); trees seed `{SEED}`.",
+        f"- Pass = window_recall >= {PASS_THRESHOLD} and defining_feature_recall >= {PASS_THRESHOLD} and lift > 1.",
+        f"- Behaviours passing: **{summary['n_behaviours_rediscovered']} / {len(rows)}**; mean window recall "
+        f"**{100*summary['mean_window_recall']:.1f}%** vs union coverage **{100*coverage:.1f}%** "
+        f"(mean lift **{summary['mean_lift']:.2f}x**).",
         "",
-        "| Short Code | Hidden Behaviour (`action_type`) | True `n` | Rediscovered `n` | Window Recall | Feature Recall | Best Single Auto-Tree Leaf Recall (`Auto Mean 60s`) | Closest Auto-Discovered Tree Rule | Status |",
-        "|---|---|---:|---:|---:|---:|---|---|---|",
+        "| Code | Behaviour | True n | Window recall | Union coverage | Lift | Best-leaf recall | Best-leaf precision | Feature recall | Status |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
-    for r in results_per_behaviour:
-        bl = r["best_matching_auto_leaf"] or {}
+    for r in rows:
         md.append(
-            f"| `{r['short_code']}` | `{r['action_type']}` | {r['n_true_windows']:,} | {r['n_rediscovered_windows']:,} | "
-            f"**{100*r['window_recall']:.1f}%** | **{100*r['defining_feature_recall']:.1f}%** | "
-            f"`{100*bl.get('single_leaf_recall', 0.0):.1f}%` (`{bl.get('auto_mean_60s_pts', 0.0):+.2f}` WP pts) | "
-            f"`{bl.get('auto_rule', '')}` | {'PASS' if r['rediscovered'] else 'PARTIAL'} |"
+            f"| `{r['short_code']}` | `{r['action_type']}` | {r['n_true_windows']:,} | {100*r['window_recall']:.1f}% | "
+            f"{100*r['union_coverage']:.1f}% | {r['lift']:.2f}x | {100*r['best_leaf_recall']:.1f}% | "
+            f"{100*r['best_leaf_precision']:.1f}% | {100*r['defining_feature_recall']:.1f}% | "
+            f"{'PASS' if r['rediscovered'] else 'FAIL'} |"
         )
     out_md.write_text("\n".join(md), encoding="utf-8")
     return summary
@@ -286,9 +248,7 @@ def run_rediscovery_test(
 
 if __name__ == "__main__":
     s = run_rediscovery_test()
-    print(f"Behaviours rediscovered: {s['n_behaviours_rediscovered']} / {s['n_hidden_behaviours_tested']} ({100*s['behaviour_rediscovery_rate']:.1f}%)")
-    print(f"Mean window recall: {100*s['mean_window_recall']:.1f}%, Mean feature recall: {100*s['mean_defining_feature_recall']:.1f}%")
-    df = pd.DataFrame(s["per_behaviour"])[
-        ["short_code", "action_type", "n_true_windows", "n_rediscovered_windows", "window_recall", "defining_feature_recall", "rediscovered"]
-    ]
-    print(df.to_string(index=False))
+    print(f"Passing: {s['n_behaviours_rediscovered']} / {s['n_hidden_behaviours_tested']}; "
+          f"mean recall {100*s['mean_window_recall']:.1f}%, union coverage {100*s['union_coverage']:.1f}%, "
+          f"mean lift {s['mean_lift']:.2f}x, mean feature recall {100*s['mean_defining_feature_recall']:.1f}%")
+    print(pd.DataFrame(s["per_behaviour"]).drop(columns=["action_name", "defining_features", "rediscovered_defining_features"]).to_string(index=False))

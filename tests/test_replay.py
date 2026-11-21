@@ -430,7 +430,17 @@ window.addEventListener("load", function() {
   const obj807 = window.__getObjectiveMarkerStates(807.0);
   const obj812 = window.__getObjectiveMarkerStates(812.0);
 
+  const cv = document.getElementById("minimap-canvas");
+  const r0 = cv.getBoundingClientRect();
+  const rad1 = window.__aliveDotRadius();
+  cv.dispatchEvent(new WheelEvent("wheel", {deltaY: -500, clientX: r0.left + 270, clientY: r0.top + 270, cancelable: true, bubbles: true}));
+  const zoomAfterWheel = S.zoom;
+  const radZoomed = window.__aliveDotRadius();
+  const tAfterZoom = S.currentT;
+  document.getElementById("zoom-reset-btn").click();
+
   const res = {
+    zoom_after_wheel: zoomAfterWheel, zoom_after_reset: S.zoom, dot_r_1x: rad1, dot_r_zoomed: radZoomed,
     wp_series_len: D.timelines.wp_blue.length,
     gold_series_len: D.timelines.gold_diff.length,
     annotations_len: D.annotations.length,
@@ -455,7 +465,13 @@ window.addEventListener("load", function() {
     respawn_412_0: [leo412.x, leo412.y, leo412.alive, leo412.mode],
     t_after_60_frames_at_8x: tAfterPlayback,
     panels_same_dom_node: (objNodeBefore === objNodeAfter) && (plNodeBefore === plNodeAfter),
-    recent_box_has_text: document.getElementById("objective-timers").textContent.includes("Recent (60 s):")
+    recent_box_has_text: document.getElementById("objective-timers").textContent.includes("Recent (60 s):"),
+    feed_vs_players: (function() {
+      const f = document.getElementById("kill-feed").getBoundingClientRect();
+      const p = document.getElementById("bottom-players-card").getBoundingClientRect();
+      return [f.bottom <= p.top || f.top >= p.bottom || f.right <= p.left || f.left >= p.right,
+              document.documentElement.scrollHeight];
+    })()
   };
   const pre = document.createElement("pre");
   pre.id = "browser-check-result";
@@ -481,6 +497,8 @@ window.addEventListener("load", function() {
     end = dom.find("</pre>", start)
     res = json.loads(dom[start + len(tag) : end])
     assert res["wp_series_len"] == 580
+    assert res["zoom_after_wheel"] > 1.5 and res["zoom_after_reset"] == 1
+    assert res["dot_r_1x"] == res["dot_r_zoomed"] == 5.5
     assert res["gold_series_len"] > 500
     assert res["annotations_len"] > 0
     assert res["t_after_ann_click"] == res["first_ann"][0]
@@ -503,3 +521,4 @@ window.addEventListener("load", function() {
     assert res["t_after_60_frames_at_8x"] == 240.0
     assert res["panels_same_dom_node"] is True
     assert res["recent_box_has_text"] is True
+    assert res["feed_vs_players"][0] is True  # kill feed never overlaps the Players card

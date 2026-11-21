@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import socket
@@ -17,12 +18,22 @@ import pandas as pd
 
 from src.config import ARTIFACTS_DIR, get_data_dir
 from src.detectors import ACTIONS_PATH
+from src.fight_context import fight_context_mask
 from src.discovery import CANDIDATE_PATTERN_SPECS, prepare_eligible_windows
 from src.window_features import WINDOW_FEATURES_PATH
 
 REVIEW_DIR = ARTIFACTS_DIR / "review"
-POOL_PARQUET_PATH = REVIEW_DIR / "window_pool_300.parquet"
-POOL_JSON_PATH = REVIEW_DIR / "window_pool_300.json"
+# v2 = pool with fight-context windows removed. Queue/label files carry the suffix so v1 labels are kept, not mixed.
+POOL_VERSION = "v2"
+log = logging.getLogger(__name__)
+
+
+def _vsuffix(pool_version: str) -> str:
+    return f"_{pool_version}" if pool_version else ""
+
+
+POOL_PARQUET_PATH = REVIEW_DIR / f"window_pool_300{_vsuffix(POOL_VERSION)}.parquet"
+POOL_JSON_PATH = REVIEW_DIR / f"window_pool_300{_vsuffix(POOL_VERSION)}.json"
 
 LEAGUE_RANKS: list[str] = [
     "Challenger",
@@ -38,7 +49,8 @@ LEAGUE_RANKS: list[str] = [
     "Unranked / Coach",
 ]
 
-VALID_WINDOW_LABELS = ("Mistake", "Fine", "Good play", "Skip")
+VALID_WINDOW_LABELS = ("Mistake", "Fine", "Good play", "Skip", "Not macro (fight)")
+NOT_MACRO_LABEL = "Not macro (fight)"
 VALID_RULE_VERDICTS = ("Real", "Not real", "Change it")
 
 POOL_SIZE = 300
@@ -156,13 +168,15 @@ def build_or_load_window_pool(
     wf_path: Path = WINDOW_FEATURES_PATH,
     actions_path: Path = ACTIONS_PATH,
     force_rebuild: bool = False,
+    pool_version: str = POOL_VERSION,
 ) -> pd.DataFrame:
     """Build or load the stratified pool of 300 windows (100 flagged, 100 random, 100 big swings;
-    60 overlap windows + 240 unique split windows).
+    60 overlap windows + 240 unique split windows). Version v2+ excludes fight-context windows
+    (src/fight_context.py) from all three strata; `pool_version=""` is the legacy unfiltered pool.
     """
     review_dir.mkdir(parents=True, exist_ok=True)
-    pq_path = review_dir / "window_pool_300.parquet"
-    js_path = review_dir / "window_pool_300.json"
+    pq_path = review_dir / f"window_pool_300{_vsuffix(pool_version)}.parquet"
+    js_path = review_dir / f"window_pool_300{_vsuffix(pool_version)}.json"
     if pq_path.exists() and not force_rebuild:
         pool_existing = pd.read_parquet(pq_path)
         if "team_name" not in pool_existing.columns:
@@ -173,12 +187,17 @@ def build_or_load_window_pool(
     rng = np.random.RandomState(42)
     wf_df = ensure_team_name(pd.read_parquet(wf_path))
     el = ensure_team_name(prepare_eligible_windows(wf_df))
+    stats: dict[str, Any] = {"pool_version": pool_version, "eligible_windows": int(len(el))}
+    if pool_version:
+        el_fight = fight_context_mask(el).to_numpy()
+        stats["eligible_fight_context_removed"] = int(el_fight.sum())
+        el = el.loc[~el_fight].reset_index(drop=True)
     actions_df = ensure_team_name(pd.read_parquet(actions_path)) if actions_path.exists() else pd.DataFrame()
 
     keep_cols = [
         "series_id", "game_id", "t_start", "t_end", "player_id", "player_name",
         "team_id", "team_name", "side", "role", "champion", "game_phase", "map_zone",
-        "wp_start", "value_15s_pts", "value_60s_pts", "value_obj_pts",
+        "wp_start", "value_15s_pts", "value_60s_pts", "value_obj_pts", "x", "y",
     ]
     el_cols = [c for c in keep_cols if c in el.columns]
 
@@ -188,6 +207,11 @@ def build_or_load_window_pool(
             subset=["game_id", "t_start", "player_id"]
         )
         act_sub = ensure_team_name(act_sub)
+        if pool_version:
+            act_fight = fight_context_mask(act_sub).to_numpy()
+            stats["flagged_candidates"] = int(len(act_sub))
+            stats["flagged_fight_context_removed"] = int(act_fight.sum())
+            act_sub = act_sub.loc[~act_fight].reset_index(drop=True)
     else:
         act_sub = el.iloc[:1000][el_cols].copy()
         act_sub = ensure_team_name(act_sub)
@@ -243,7 +267,13 @@ def build_or_load_window_pool(
     pool = pool.iloc[rng.permutation(len(pool))].reset_index(drop=True)
     pool["window_id"] = [f"W{i + 1:03d}" for i in range(len(pool))]
 
+    stats["stratum_counts"] = {k: int(v) for k, v in pool["hidden_source"].value_counts().items()}
+    for name in ("big_wp_swing", "random", "flagged_pattern"):
+        if stats["stratum_counts"].get(name, 0) < 100:
+            log.warning("Stratum %s has only %d windows after fight filter", name, stats["stratum_counts"].get(name, 0))
+    log.info("Pool %s stats: %s", pool_version, stats)
     pool.to_parquet(pq_path, index=False)
+    js_path.with_name(js_path.stem + "_meta.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     # Public metadata JSON (without hidden_source so client inspection doesn't spoil)
     public_cols = [
         "window_id", "series_id", "game_id", "t_start", "t_end",
@@ -261,16 +291,17 @@ def get_or_assign_labeller_queue(
     labeller_rank: str = "",
     review_dir: Path = REVIEW_DIR,
     unique_batch_size: int = UNIQUE_BATCH_PER_LABELLER,
+    pool_version: str = POOL_VERSION,
 ) -> list[dict[str, Any]]:
     """Assign and persist a shuffled queue for `labeller_name`:
     - All 60 overlap windows
     - Plus `unique_batch_size` (60) non-overlap windows not yet claimed by any existing `queue_*.json`
-    Writes ONLY `review_dir / f"queue_{safe_name}.json"`. Never writes to another labeller's file.
+    Writes ONLY `review_dir / f"queue_{safe_name}{_vsuffix(pool_version)}.json"`. Never writes to another labeller's file.
     """
     review_dir.mkdir(parents=True, exist_ok=True)
     safe = sanitize_labeller_name(labeller_name)
-    q_path = review_dir / f"queue_{safe}.json"
-    pool = build_or_load_window_pool(review_dir=review_dir)
+    q_path = review_dir / f"queue_{safe}{_vsuffix(pool_version)}.json"
+    pool = build_or_load_window_pool(review_dir=review_dir, pool_version=pool_version)
 
     if q_path.exists():
         data = json.loads(q_path.read_text(encoding="utf-8"))
@@ -278,7 +309,7 @@ def get_or_assign_labeller_queue(
 
     # Inspect other labellers' queue files (read-only) to find already-claimed non-overlap window_ids
     claimed_non_overlap: set[str] = set()
-    for other_q in sorted(review_dir.glob("queue_*.json")):
+    for other_q in sorted(review_dir.glob(f"queue_*{_vsuffix(pool_version)}.json")):
         if other_q.name == q_path.name:
             continue
         try:
@@ -318,16 +349,16 @@ def get_or_assign_labeller_queue(
     return queue_items
 
 
-def labels_csv_path(labeller_name: str, review_dir: Path = REVIEW_DIR) -> Path:
-    return review_dir / f"labels_{sanitize_labeller_name(labeller_name)}.csv"
+def labels_csv_path(labeller_name: str, review_dir: Path = REVIEW_DIR, pool_version: str = POOL_VERSION) -> Path:
+    return review_dir / f"labels_{sanitize_labeller_name(labeller_name)}{_vsuffix(pool_version)}.csv"
 
 
 def rule_review_csv_path(labeller_name: str, review_dir: Path = REVIEW_DIR) -> Path:
     return review_dir / f"rule_review_{sanitize_labeller_name(labeller_name)}.csv"
 
 
-def load_labeller_labels(labeller_name: str, review_dir: Path = REVIEW_DIR) -> pd.DataFrame:
-    p = labels_csv_path(labeller_name, review_dir=review_dir)
+def load_labeller_labels(labeller_name: str, review_dir: Path = REVIEW_DIR, pool_version: str = POOL_VERSION) -> pd.DataFrame:
+    p = labels_csv_path(labeller_name, review_dir=review_dir, pool_version=pool_version)
     if not p.exists():
         return pd.DataFrame()
     return pd.read_csv(p)
@@ -340,15 +371,16 @@ def save_window_label(
     label: str = "",
     note: str = "",
     review_dir: Path = REVIEW_DIR,
+    pool_version: str = POOL_VERSION,
 ) -> Path:
-    """Write or update one window label in `artifacts/review/labels_<name>.csv` immediately."""
+    """Write or update one window label in `artifacts/review/labels_<name>_<pool_version>.csv` immediately."""
     if window_item is None:
         raise ValueError("window_item is required")
     if label not in VALID_WINDOW_LABELS:
         raise ValueError(f"Invalid label {label!r}; expected one of {VALID_WINDOW_LABELS}")
     review_dir.mkdir(parents=True, exist_ok=True)
-    p = labels_csv_path(labeller_name, review_dir=review_dir)
-    existing = load_labeller_labels(labeller_name, review_dir=review_dir)
+    p = labels_csv_path(labeller_name, review_dir=review_dir, pool_version=pool_version)
+    existing = load_labeller_labels(labeller_name, review_dir=review_dir, pool_version=pool_version)
 
     new_row = {
         "labeller_name": str(labeller_name).strip(),
@@ -486,11 +518,13 @@ def _subset_agreement(sub_df: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def compute_label_agreement(review_dir: Path = REVIEW_DIR) -> dict[str, Any]:
+def compute_label_agreement(review_dir: Path = REVIEW_DIR, pool_version: str = POOL_VERSION) -> dict[str, Any]:
     """Step N.6: On the overlap windows, report agreement between labellers
     (percentage agreement and Fleiss' kappa), overall and by rank, plus model value agreement.
     """
-    files = sorted(review_dir.glob("labels_*.csv"))
+    files = sorted(review_dir.glob(f"labels_*{_vsuffix(pool_version)}.csv"))
+    if not pool_version:  # legacy files only: skip versioned ones such as labels_x_v2.csv
+        files = [f for f in files if not re.search(r"_v\d+\.csv$", f.name)]
     frames = []
     for f in files:
         try:
@@ -528,7 +562,7 @@ def compute_label_agreement(review_dir: Path = REVIEW_DIR) -> dict[str, Any]:
 
     # Compare human labels with model 60s values from the 300-window pool
     model_comparison: dict[str, Any] = {}
-    pool_path = review_dir / "window_pool_300.parquet"
+    pool_path = review_dir / f"window_pool_300{_vsuffix(pool_version)}.parquet"
     if pool_path.exists():
         pool = pd.read_parquet(pool_path)
         merged = all_labels.merge(
@@ -546,14 +580,55 @@ def compute_label_agreement(review_dir: Path = REVIEW_DIR) -> dict[str, Any]:
                     "mean_value_obj_pts": round(float(sub["value_obj_pts"].mean()), 3),
                 }
 
+    # "Not macro (fight)" is excluded from kappa (like Skip) but its share per labeller shows filter misses.
+    not_macro: dict[str, Any] = {}
+    for name, grp in all_labels.groupby("labeller_name", sort=True):
+        n_nm = int((grp["label"] == NOT_MACRO_LABEL).sum())
+        not_macro[str(name)] = {"n_labels": int(len(grp)), "n_not_macro_fight": n_nm,
+                                "share": round(n_nm / len(grp), 4)}
+
     out = {
+        "pool_version": pool_version,
         "n_label_files": len(files),
+        "not_macro_fight_by_labeller": not_macro,
         "labellers": sorted(all_labels["labeller_name"].astype(str).unique().tolist()),
         "overall": overall,
         "by_rank": by_rank,
         "model_value_by_human_label": model_comparison,
     }
-    (review_dir / "agreement_summary.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    (review_dir / f"agreement_summary{_vsuffix(pool_version)}.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    return out
+
+
+RULE_EXAMPLES_PATH = REVIEW_DIR / "rule_examples_nonfight.json"
+
+
+def build_nonfight_rule_examples(
+    wf_path: Path = WINDOW_FEATURES_PATH, out_path: Path = RULE_EXAMPLES_PATH, per_rule: int = 3,
+) -> dict[str, Any]:
+    """Per rule, the `per_rule` worst-60s-value non-fight-context windows from distinct games.
+    Writes {pattern_id: {"examples": [...], "n_matches": int, "n_non_fight": int}} for the Rule Review tab."""
+    el = prepare_eligible_windows(pd.read_parquet(wf_path))
+    out: dict[str, Any] = {}
+    for spec in CANDIDATE_PATTERN_SPECS:
+        sub = el.loc[spec["mask_fn"](el)]
+        fight = fight_context_mask(sub).to_numpy()
+        ok = sub.loc[~fight].sort_values("value_60s_pts", kind="stable").drop_duplicates("game_id").head(per_rule)
+        out[spec["pattern_id"]] = {
+            "n_matches": int(len(sub)),
+            "n_non_fight": int((~fight).sum()),
+            "examples": [
+                {
+                    "player_name": str(r.player_name), "champion": str(r.champion), "role": str(r.role),
+                    "game_id": str(r.game_id), "series_id": str(r.series_id), "t_start": int(r.t_start),
+                    "value_60s_pts": round(float(r.value_60s_pts), 2),
+                    "replay_link": f"?game_id={r.game_id}&t={int(r.t_start)}&series_id={r.series_id}",
+                }
+                for r in ok.itertuples(index=False)
+            ],
+        }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
     return out
 
 

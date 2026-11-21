@@ -2,7 +2,7 @@
 
 > **Status: DRAFT — awaiting domain-lead review**
 >
-> **Data Scope & Hard Constraints:** All 12 rules below are defined strictly over verified fields in `artifacts/window_features.parquet` evaluated causally at window start `t_start` (`15 s` windows, `alive == True`, `position_unknown == False`). No vision fields (trinket wards, fog of war, facechecks) and no summoner spell fields (Flash/Teleport) are used. All values report statistical associations with subsequent win-probability changes (`WP(t_start + H) - WP(t_start)`), never causal claims.
+> **Data Scope & Hard Constraints:** All 12 rules below are defined strictly over verified fields in `artifacts/window_features.parquet` evaluated causally at window start `t_start` (`15 s` windows, `alive == True`, `position_unknown == False`). No vision fields (trinket wards, fog of war, facechecks) and no summoner spell fields (Flash/Teleport) are used. All values report statistical associations with subsequent win-probability changes (`WP(t_start + H) - WP(t_start)`), never causal claims. **Detector counts for the 6 selected behaviours exclude fight-context windows (macro-only, `src/fight_context.py`, 2026-11-21); the 6 candidate rows without a detector are still all-window figures.**
 
 ---
 
@@ -10,12 +10,12 @@
 
 | Rank | Pattern ID | Coach Plain-English Name | Selected for Top-6 Detector (`src/detectors.py`) | `n` Windows (Games / Players) | Sharp-Drop Rate (Lift vs `17.3%`) | Mean 15 s Value (95% CI, WP pts) | Mean 60 s Value (95% CI, WP pts) | Mean Until-Obj Value (95% CI, WP pts) |
 |---:|---|---|---|---:|---:|---:|---:|---:|
-| 1 | `P05_sidelane_overextension_outnumbered` | **Split Past River While Enemy 4-Man Pressures Baron** | **YES (`B01`)** | 1,458 (724 / 263) | `34.8%` (`2.02x`) | `-2.18` (`[-2.59, -1.78]`) | **`-3.51`** (`[-4.19, -2.84]`) | `-3.43` (`[-4.05, -2.80]`) |
-| 2 | `P10_forward_posture_against_enemy_baron` | **Stepping Past Own Tower Line vs Enemy Baron Buff** | **YES (`B02`)** | 16,156 (1,430 / 278) | `19.7%` (`1.14x`) | `-0.33` (`[-0.43, -0.21]`) | **`-1.71`** (`[-1.89, -1.52]`) | `-1.86` (`[-2.04, -1.69]`) |
-| 3 | `P04_high_unspent_gold_before_objective` | **No Recall: Sitting on 2,000+ Gold Before Objective** | **YES (`B03`)** | 4,131 (1,196 / 206) | `19.0%` (`1.10x`) | `-0.15` (`[-0.37, +0.07]`) | **`-0.80`** (`[-1.15, -0.45]`) | `-0.34` (`[-0.68, -0.00]`) |
-| 4 | `P11_long_since_reset_isolated_with_gold` | **Overstaying 2.5+ Min Without Reset While Outnumbered** | **YES (`B04`)** | 12,174 (1,683 / 245) | `21.2%` (`1.23x`) | `-0.53` (`[-0.66, -0.41]`) | **`-0.77`** (`[-0.95, -0.58]`) | `-0.62` (`[-0.81, -0.43]`) |
-| 5 | `P07_contesting_while_team_numbers_down` | **Posturing Past River While Team Is Down Numbers (4v5/3v5)** | **YES (`B05`)** | 27,689 (1,732 / 281) | `26.7%` (`1.54x`) | `-1.15` (`[-1.25, -1.06]`) | **`-0.65`** (`[-0.77, -0.52]`) | `-0.70` (`[-0.83, -0.57]`) |
-| 6 | `P08_high_team_spread_near_baron_late` | **Wide Team Split (> 3,800u) Within 30 s of Baron** | **YES (`B06`)** | 4,504 (1,148 / 262) | `15.9%` (`0.92x`) | `-0.32` (`[-0.47, -0.17]`) | **`-0.59`** (`[-0.86, -0.33]`) | `-0.53` (`[-0.84, -0.22]`) |
+| 1 | `P05_sidelane_overextension_outnumbered` | **Split Past River While Enemy 4-Man Pressures Baron** | **YES (`B01`)** | 787 (564 / 132) | `18.8%` (`1.16x`) | `-0.39` (`[-0.80, +0.02]`) | **`-1.08`** (`[-1.92, -0.25]`) | `-0.90` (`[-1.74, -0.07]`) |
+| 2 | `P10_forward_posture_against_enemy_baron` | **Stepping Past Own Tower Line vs Enemy Baron Buff** | **YES (`B02`)** | 8,488 (1,257 / 276) | `15.0%` (`0.93x`) | `-0.17` (`[-0.26, -0.09]`) | **`-1.99`** (`[-2.21, -1.76]`) | `-2.11` (`[-2.35, -1.87]`) |
+| 3 | `P04_high_unspent_gold_before_objective` | **No Recall: Sitting on 2,000+ Gold Before Objective** | **YES (`B03`)** | 2,061 (854 / 185) | `17.7%` (`1.10x`) | `-0.20` (`[-0.41, +0.02]`) | **`-0.96`** (`[-1.40, -0.51]`) | `-0.46` (`[-0.92, +0.00]`) |
+| 4 | `P11_long_since_reset_isolated_with_gold` | **Overstaying 2.5+ Min Without Reset While Outnumbered** | **YES (`B04`)** | 8,449 (1,591 / 229) | `16.8%` (`1.04x`) | `-0.05` (`[-0.16, +0.06]`) | **`-0.26`** (`[-0.45, -0.07]`) | `-0.19` (`[-0.40, +0.02]`) |
+| 5 | `P07_contesting_while_team_numbers_down` | **Posturing Past River While Team Is Down Numbers (4v5/3v5)** | **YES (`B05`)** | 12,357 (1,689 / 279) | `18.1%` (`1.12x`) | `+0.01` (`[-0.09, +0.10]`) | **`+0.59`** (`[+0.43, +0.75]`) | `+0.47` (`[+0.31, +0.64]`) |
+| 6 | `P08_high_team_spread_near_baron_late` | **Wide Team Split (> 3,800u) Within 30 s of Baron** | **YES (`B06`)** | 3,866 (1,079 / 254) | `14.3%` (`0.89x`) | `-0.19` (`[-0.32, -0.05]`) | **`-0.50`** (`[-0.77, -0.23]`) | `-0.43` (`[-0.76, -0.09]`) |
 | 7 | `P02_outnumbered_near_spawning_objective` | **Outnumbered Contest Near Dragon/Baron Pit** | Candidate | 98,867 (1,736 / 282) | `24.5%` (`1.42x`) | `-0.41` (`[-0.46, -0.36]`) | `-0.24` (`[-0.32, -0.16]`) | `-0.24` (`[-0.32, -0.17]`) |
 | 8 | `P12_carry_frontlining_closest_to_enemy` | **Mid/Bot Carry Frontlining Ahead of Teammates** | Candidate | 15,496 (1,725 / 114) | `17.7%` (`1.03x`) | `-0.30` (`[-0.39, -0.21]`) | `-0.21` (`[-0.36, -0.06]`) | `-0.29` (`[-0.45, -0.12]`) |
 | 9 | `P09_river_entry_isolated_no_ult` | **Isolated River Entry Without Ultimate Ready** | Candidate | 23,862 (1,736 / 281) | `19.5%` (`1.13x`) | `-0.27` (`[-0.34, -0.20]`) | `-0.12` (`[-0.24, -0.01]`) | `-0.07` (`[-0.20, +0.06]`) |
@@ -42,7 +42,7 @@
   - `depth_from_own_base > 0.50`: player is past the river line into enemy territory.
   - `game_time >= 1,140 s` (`19:00`) and `next_baron_timer <= 60 s`: Baron Nashor is currently alive (`0 s`) or spawning within `60 s`.
   - `enemies_near_baron_3000 >= 4`: at least 4 alive enemies are within `3,000` units of the Baron pit `(5007, 10471)`.
-- **Empirical association:** `1,458` windows (`724` games, `263` players); mean 15 s = `-2.18` WP pts, mean 60 s = **`-3.51` WP pts** (`[-4.19, -2.84]`), mean until-objective = **`-3.43` WP pts** (`[-4.05, -2.80]`).
+- **Empirical association:** `787` windows (`564` games, `132` players); mean 15 s = `-0.39` (`[-0.80, +0.02]`) WP pts, mean 60 s = **`-1.08`** (`[-1.92, -0.25]`) WP pts, mean until-objective = `-0.90` (`[-1.74, -0.07]`) WP pts; sharp-drop rate `18.8%` vs `16.2%` non-fight baseline (`1.16x`). Macro-only (fight-context windows excluded), recomputed 2026-11-21 (Step N.3); supersedes earlier all-window figures; intervals are normal-approximation at window level.
 
 ### 2. `P10_forward_posture_against_enemy_baron` (`B02` Top-6 Detector)
 - **Coach plain-English name:** **Stepping Past Own Tower Line vs Enemy Baron Buff**
@@ -56,7 +56,7 @@
   - `enemy_baron_active == 1`: opposing team currently holds active Baron Nashor buff (`baron_buff_remaining > 0`).
   - `dist_nearest_own_tower > 2,500` units: player is more than 2,500 units beyond their nearest standing friendly turret.
   - `dist_nearest_enemy < 2,600` units: within engage range of at least one alive enemy.
-- **Empirical association:** `16,156` windows (`1,430` games, `278` players); mean 15 s = `-0.33` WP pts, mean 60 s = **`-1.71` WP pts** (`[-1.89, -1.52]`), mean until-objective = **`-1.86` WP pts** (`[-2.04, -1.69]`).
+- **Empirical association:** `8,488` windows (`1,257` games, `276` players); mean 15 s = `-0.17` (`[-0.26, -0.09]`) WP pts, mean 60 s = **`-1.99`** (`[-2.21, -1.76]`) WP pts, mean until-objective = `-2.11` (`[-2.35, -1.87]`) WP pts; sharp-drop rate `15.0%` vs `16.2%` non-fight baseline (`0.93x`). Macro-only (fight-context windows excluded), recomputed 2026-11-21 (Step N.3); supersedes earlier all-window figures; intervals are normal-approximation at window level.
 
 ### 3. `P04_high_unspent_gold_before_objective` (`B03` Top-6 Detector)
 - **Coach plain-English name:** **No Recall: Sitting on 2,000+ Gold Before Objective**
@@ -72,7 +72,7 @@
   - `own_base_dist > 4,500` units: outside own base, on the map rather than shopping in fountain.
   - `time_to_next_objective <= 60 s`: Dragon or Baron is alive (`0 s`) or spawning within `60 s`.
   - `dist_nearest_enemy < 3,000` units: contesting or posturing near an enemy without having spent gold.
-- **Empirical association:** `4,131` windows (`1,196` games, `206` players); mean 15 s = `-0.15` WP pts, mean 60 s = **`-0.80` WP pts** (`[-1.15, -0.45]`), mean until-objective = `-0.34` WP pts.
+- **Empirical association:** `2,061` windows (`854` games, `185` players); mean 15 s = `-0.20` (`[-0.41, +0.02]`) WP pts, mean 60 s = **`-0.96`** (`[-1.40, -0.51]`) WP pts, mean until-objective = `-0.46` (`[-0.92, +0.00]`) WP pts; sharp-drop rate `17.7%` vs `16.2%` non-fight baseline (`1.10x`). Macro-only (fight-context windows excluded), recomputed 2026-11-21 (Step N.3); supersedes earlier all-window figures; intervals are normal-approximation at window level.
 
 ### 4. `P11_long_since_reset_isolated_with_gold` (`B04` Top-6 Detector)
 - **Coach plain-English name:** **Overstaying 2.5+ Min Without Reset While Outnumbered**
@@ -87,7 +87,7 @@
   - `time_since_recall_or_death > 150 s`: more than 2.5 minutes on the map since last fountain visit or respawn.
   - `unspent_gold >= 1,500` gold: accumulated unspent gold from waves/camps/kills.
   - `own_base_dist > 5,000` units and `local_numbers_diff <= -1`: outside own base with fewer allies than enemies within `2,500` units.
-- **Empirical association:** `12,174` windows (`1,683` games, `245` players); mean 15 s = `-0.53` WP pts, mean 60 s = **`-0.77` WP pts** (`[-0.95, -0.58]`), mean until-objective = `-0.62` WP pts.
+- **Empirical association:** `8,449` windows (`1,591` games, `229` players); mean 15 s = `-0.05` (`[-0.16, +0.06]`) WP pts, mean 60 s = **`-0.26`** (`[-0.45, -0.07]`) WP pts, mean until-objective = `-0.19` (`[-0.40, +0.02]`) WP pts; sharp-drop rate `16.8%` vs `16.2%` non-fight baseline (`1.04x`). Macro-only (fight-context windows excluded), recomputed 2026-11-21 (Step N.3); supersedes earlier all-window figures; intervals are normal-approximation at window level.
 
 ### 5. `P07_contesting_while_team_numbers_down` (`B05` Top-6 Detector)
 - **Coach plain-English name:** **Posturing Past River While Team Is Down Numbers (4v5/3v5)**
@@ -101,7 +101,7 @@
   - `team_alive_diff <= -1`: player's team has fewer alive champions on the map than the enemy team (`own_alive_count < enemy_alive_count`).
   - `depth_from_own_base > 0.48`: positioned at or past the river midline.
   - `dist_nearest_enemy < 2,500` units: within engage/catch range of an alive enemy.
-- **Empirical association:** `27,689` windows (`1,732` games, `281` players); mean 15 s = `-1.15` WP pts, mean 60 s = **`-0.65` WP pts** (`[-0.77, -0.52]`), mean until-objective = `-0.70` WP pts.
+- **Empirical association:** `12,357` windows (`1,689` games, `279` players); mean 15 s = `+0.01` (`[-0.09, +0.10]`) WP pts, mean 60 s = **`+0.59`** (`[+0.43, +0.75]`) WP pts, mean until-objective = `+0.47` (`[+0.31, +0.64]`) WP pts; sharp-drop rate `18.1%` vs `16.2%` non-fight baseline (`1.12x`). **Not associated with lower WP outside fights:** the mean 60 s value is positive, so this rule is not a mistake signal once fight windows are removed; keep it only as a context rule. Macro-only (fight-context windows excluded), recomputed 2026-11-21 (Step N.3); supersedes earlier all-window figures; intervals are normal-approximation at window level.
 
 ### 6. `P08_high_team_spread_near_baron_late` (`B06` Top-6 Detector)
 - **Coach plain-English name:** **Wide Team Split (> 3,800u) Within 30 s of Baron**
@@ -117,7 +117,7 @@
   - `game_time >= 1,200 s` (`20:00`) and `next_baron_timer <= 30 s`: mid/late game with Baron alive or spawning within `30 s`.
   - `team_spread > 3,800` units and `dist_to_team_centroid > 4,200` units: team is spread across multiple lanes and the focal player is detached from the team centroid.
   - `dist_nearest_enemy < 2,800` units: exposed to enemy collapse.
-- **Empirical association:** `4,504` windows (`1,148` games, `262` players); mean 15 s = `-0.32` WP pts, mean 60 s = **`-0.59` WP pts** (`[-0.86, -0.33]`), mean until-objective = `-0.53` WP pts.
+- **Empirical association:** `3,866` windows (`1,079` games, `254` players); mean 15 s = `-0.19` (`[-0.32, -0.05]`) WP pts, mean 60 s = **`-0.50`** (`[-0.77, -0.23]`) WP pts, mean until-objective = `-0.43` (`[-0.76, -0.09]`) WP pts; sharp-drop rate `14.3%` vs `16.2%` non-fight baseline (`0.89x`). Macro-only (fight-context windows excluded), recomputed 2026-11-21 (Step N.3); supersedes earlier all-window figures; intervals are normal-approximation at window level.
 
 ### 7. `P02_outnumbered_near_spawning_objective`
 - **Coach plain-English name:** **Outnumbered Contest Near Dragon/Baron Pit**

@@ -1212,15 +1212,16 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   }}
   .macro-callout {{
     width: 100%; margin-top: 8px; padding: 8px 10px;
-    background: rgba(210, 153, 34, 0.14); border: 1px solid #d29922; border-radius: 6px;
-    font-size: 12px; line-height: 1.45; color: #f0f6fc;
+    background: #111822; border: 1px solid #1f2a38; border-left: 4px solid #d29922; border-radius: 6px;
+    font-size: 12px; line-height: 1.45; color: #c9d1d9;
   }}
   .macro-callout.active-neg {{
-    background: rgba(248, 81, 73, 0.16); border-color: #f85149;
+    background: #111822; border-color: #1f2a38; border-left-color: #f0a020;
   }}
   .macro-callout-title {{
-    font-weight: 700; font-size: 13px; color: #ffdf5d; margin-bottom: 2px;
+    font-weight: 700; font-size: 13px; color: #ffc533; margin-bottom: 2px;
   }}
+  #macro-callout-body {{ color: #c9d1d9; }}
   .wp-chart-wrap {{
     width: 100%; margin-top: 8px; padding-top: 6px; border-top: 1px solid #1f2a38;
   }}
@@ -1308,6 +1309,11 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   <div class="main-grid">
     <div class="canvas-card">
       <canvas id="minimap-canvas" width="540" height="540"></canvas>
+      <div class="interp-note" style="align-items:center;">
+        <span>Wheel: zoom at cursor | drag: pan | double-click: reset</span>
+        <button id="zoom-reset-btn" class="btn" type="button">Reset zoom (1.0x)</button>
+      </div>
+      <div id="kill-feed" class="timers-box" style="width:100%;padding:0 4px;max-height:112px;overflow-y:auto;position:static;"></div>
       <div class="interp-note">
         <span>Movement between samples is interpolated.</span>
         <span id="deep-link-code" style="font-family:monospace;color:#6bb8ff;"></span>
@@ -1475,6 +1481,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     objectiveMarkers: {{}},
     activeMacroIdeas: [],
     selectedAnnotation: null,
+    zoom: 1, panX: 0, panY: 0,
     highlightPlayerId: DATA.highlight_player_id ? String(DATA.highlight_player_id) : null,
     clipWindow: Array.isArray(DATA.clip_window) && DATA.clip_window.length === 2 ? [Number(DATA.clip_window[0]), Number(DATA.clip_window[1])] : null,
   }};
@@ -1505,8 +1512,53 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     return "Even (0 g)";
   }}
 
-  function toCanvasX(wx) {{ return (wx / MAP_MAX) * CSS_SIZE; }}
-  function toCanvasY(wy) {{ return ((MAP_MAX - wy) / MAP_MAX) * CSS_SIZE; }}
+  // View transform: only positions/map extents scale with zoom; dot/line/font sizes stay in screen px.
+  function toCanvasX(wx) {{ return (wx / MAP_MAX) * CSS_SIZE * state.zoom + state.panX; }}
+  function toCanvasY(wy) {{ return ((MAP_MAX - wy) / MAP_MAX) * CSS_SIZE * state.zoom + state.panY; }}
+  const DOT_R_ALIVE = 5.5, DOT_R_DEAD = 4.8;
+  window.__aliveDotRadius = function() {{ return DOT_R_ALIVE; }};
+  function clampPan() {{
+    const lo = CSS_SIZE * (1 - state.zoom);
+    state.panX = Math.max(lo, Math.min(0, state.panX));
+    state.panY = Math.max(lo, Math.min(0, state.panY));
+  }}
+  function setZoom(z2, mx, my) {{
+    z2 = Math.max(1, Math.min(6, z2));
+    const k = z2 / state.zoom;
+    state.panX = mx - (mx - state.panX) * k;
+    state.panY = my - (my - state.panY) * k;
+    state.zoom = z2;
+    clampPan();
+    zoomBtn.textContent = "Reset zoom (" + z2.toFixed(1) + "x)";
+    renderFrame(false);
+  }}
+  const zoomBtn = document.getElementById("zoom-reset-btn");
+  const killFeed = document.getElementById("kill-feed");
+  function canvasPt(e) {{
+    const r = canvas.getBoundingClientRect();
+    return [(e.clientX - r.left) * CSS_SIZE / r.width, (e.clientY - r.top) * CSS_SIZE / r.height];
+  }}
+  function resetZoom() {{ state.panX = 0; state.panY = 0; setZoom(1, 0, 0); }}
+  canvas.addEventListener("wheel", function(e) {{
+    e.preventDefault();
+    const pt = canvasPt(e);
+    setZoom(state.zoom * Math.exp(-e.deltaY * 0.0015), pt[0], pt[1]);
+  }}, {{ passive: false }});
+  let dragLast = null;
+  canvas.addEventListener("mousedown", function(e) {{ dragLast = canvasPt(e); }});
+  window.addEventListener("mouseup", function() {{ dragLast = null; }});
+  window.addEventListener("mousemove", function(e) {{
+    if (!dragLast || state.zoom <= 1) return;
+    const pt = canvasPt(e);
+    state.panX += pt[0] - dragLast[0];
+    state.panY += pt[1] - dragLast[1];
+    dragLast = pt;
+    clampPan();
+    renderFrame(false);
+  }});
+  canvas.addEventListener("dblclick", resetZoom);
+  zoomBtn.addEventListener("click", resetZoom);
+  window.__setZoom = setZoom;
 
   function patternMeta(patId) {{
     const key = String(patId || "");
@@ -2151,7 +2203,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 
     // River corridor
     ctx.strokeStyle = "rgba(45, 136, 184, 0.36)";
-    ctx.lineWidth = 28;
+    ctx.lineWidth = 28 * state.zoom;
     ctx.lineCap = "round";
     ctx.beginPath();
     ctx.moveTo(toCanvasX(2200), toCanvasY(12800));
@@ -2163,7 +2215,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 
     // Lanes (Top, Mid, Bot)
     ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
-    ctx.lineWidth = 16;
+    ctx.lineWidth = 16 * state.zoom;
     ctx.lineJoin = "round";
     // Top lane
     ctx.beginPath();
@@ -2187,11 +2239,11 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     ctx.strokeStyle = "rgba(56, 139, 253, 0.35)";
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(toCanvasX(400), toCanvasY(400), (3400 / MAP_MAX) * CSS_SIZE, -Math.PI / 2, 0);
+    ctx.arc(toCanvasX(400), toCanvasY(400), (3400 / MAP_MAX) * CSS_SIZE * state.zoom, -Math.PI / 2, 0);
     ctx.stroke();
     ctx.strokeStyle = "rgba(248, 81, 73, 0.35)";
     ctx.beginPath();
-    ctx.arc(toCanvasX(14600), toCanvasY(14600), (3400 / MAP_MAX) * CSS_SIZE, Math.PI / 2, Math.PI);
+    ctx.arc(toCanvasX(14600), toCanvasY(14600), (3400 / MAP_MAX) * CSS_SIZE * state.zoom, Math.PI / 2, Math.PI);
     ctx.stroke();
     ctx.restore();
   }}
@@ -2327,7 +2379,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     const t = state.currentT;
     ctx.clearRect(0, 0, CSS_SIZE, CSS_SIZE);
     if (mapLoaded) {{
-      ctx.drawImage(mapImg, 0, 0, CSS_SIZE, CSS_SIZE);
+      ctx.drawImage(mapImg, state.panX, state.panY, CSS_SIZE * state.zoom, CSS_SIZE * state.zoom);
     }} else {{
       drawOriginalRiftMap();
     }}
@@ -2387,6 +2439,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 
     // Players + live team gold calculation
     const framePlayers = [];
+    const labelQueue = [];
     let blueGoldSum = 0;
     let redGoldSum = 0;
     for (let i = 0; i < DATA.players.length; i++) {{
@@ -2411,18 +2464,18 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       if (isFocalHighlight) {{
         ctx.save();
         ctx.strokeStyle = "#00f2fe";
-        ctx.lineWidth = 3.2;
+        ctx.lineWidth = 2.4;
         ctx.beginPath();
-        ctx.arc(cx, cy, 13.5, 0, Math.PI * 2);
+        ctx.arc(cx, cy, 10.5, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }}
       if (activePat) {{
         ctx.save();
         ctx.strokeStyle = "#ffdf5d";
-        ctx.lineWidth = 2.6;
+        ctx.lineWidth = 1.8;
         ctx.beginPath();
-        ctx.arc(cx, cy, 11.5, 0, Math.PI * 2);
+        ctx.arc(cx, cy, 8.8, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }}
@@ -2431,15 +2484,15 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       ctx.globalAlpha = alpha;
       ctx.fillStyle = dotColor;
       ctx.strokeStyle = isDead ? "#cccccc" : "#ffffff";
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.arc(cx, cy, isDead ? 6.0 : 7.2, 0, Math.PI * 2);
+      ctx.arc(cx, cy, isDead ? DOT_R_DEAD : DOT_R_ALIVE, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.restore();
 
       if (isDead) {{
-        drawStrokedText("\u00d7", cx, cy, "#e6edf3", "700 10px sans-serif", "center", "middle");
+        drawStrokedText("\u00d7", cx, cy, "#e6edf3", "700 9px sans-serif", "center", "middle");
       }} else if (isUnknown) {{
         drawStrokedText("?", cx, cy, "#ffffff", "700 10px sans-serif", "center", "middle");
       }}
@@ -2461,23 +2514,27 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       ctx.fillRect(bx, by, bw * hp, bh);
       ctx.restore();
 
-      const label = p.role.toUpperCase() + ": " + p.champion;
-      const lx = Math.max(38, Math.min(CSS_SIZE - 38, cx));
-      const ly = nearTop ? (by + bh + 2) : (by - 2);
-      const baseline = nearTop ? "top" : "bottom";
-      ctx.save();
-      ctx.globalAlpha = Math.max(alpha, 0.65);
-      drawStrokedText(label, lx, ly, "#ffffff", "700 9.5px sans-serif", "center", baseline);
-      if (activePat) {{
-        const pMeta = patternMeta(activePat[2]);
-        const tagY = nearTop ? (ly + 11) : (ly - 11);
-        drawStrokedText("[" + pMeta.title + "]", lx, tagY, "#ffdf5d", "700 8.5px sans-serif", "center", baseline);
-      }} else if (isFocalHighlight) {{
-        const tagY = nearTop ? (ly + 11) : (ly - 11);
-        drawStrokedText("[\u2605 FOCAL: " + p.player_name + "]", lx, tagY, "#00f2fe", "700 9px sans-serif", "center", baseline);
-      }}
-      ctx.restore();
+      labelQueue.push({{ text: p.champion, x: Math.max(24, Math.min(CSS_SIZE - 24, cx)),
+        y: nearTop ? (by + bh + 2) : (by - 2), base: nearTop ? "top" : "bottom",
+        alpha: Math.max(alpha, 0.65), prio: isFocalHighlight ? 0 : (activePat ? 1 : 2) }});
     }}
+    // Greedy label placement: highest priority first, skip any label overlapping one already drawn.
+    labelQueue.sort(function(a, b) {{ return a.prio - b.prio; }});
+    const placed = [];
+    ctx.save();
+    ctx.font = "700 9px sans-serif";
+    labelQueue.forEach(function(L) {{
+      const w = ctx.measureText(L.text).width + 2, h = 11;
+      const x0 = L.x - w / 2, y0 = L.base === "top" ? L.y : L.y - h;
+      for (let i = 0; i < placed.length; i++) {{
+        const r = placed[i];
+        if (x0 < r[0] + r[2] && x0 + w > r[0] && y0 < r[1] + r[3] && y0 + h > r[1]) return;
+      }}
+      placed.push([x0, y0, w, h]);
+      ctx.globalAlpha = L.alpha;
+      drawStrokedText(L.text, L.x, L.y, "#ffffff", "700 9px sans-serif", "center", L.base);
+    }});
+    ctx.restore();
     state.lastFramePlayers = framePlayers;
     state.currentBlueGold = blueGoldSum;
     state.currentRedGold = redGoldSum;
@@ -2490,28 +2547,14 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
       const kx = toCanvasX(Math.max(300, Math.min(MAP_MAX - 300, k.x)));
       const ky = toCanvasY(Math.max(300, Math.min(MAP_MAX - 300, k.y)));
       ctx.save();
-      ctx.strokeStyle = "#000000";
-      ctx.lineWidth = 3.2;
-      ctx.beginPath();
-      ctx.moveTo(kx - 5.5, ky - 5.5); ctx.lineTo(kx + 5.5, ky + 5.5);
-      ctx.moveTo(kx + 5.5, ky - 5.5); ctx.lineTo(kx - 5.5, ky + 5.5);
-      ctx.stroke();
+      ctx.globalAlpha = 0.6;
       ctx.strokeStyle = "#ffeb3b";
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.moveTo(kx - 5.5, ky - 5.5); ctx.lineTo(kx + 5.5, ky + 5.5);
-      ctx.moveTo(kx + 5.5, ky - 5.5); ctx.lineTo(kx - 5.5, ky + 5.5);
+      ctx.moveTo(kx - 4, ky - 4); ctx.lineTo(kx + 4, ky + 4);
+      ctx.moveTo(kx + 4, ky - 4); ctx.lineTo(kx - 4, ky + 4);
       ctx.stroke();
       ctx.restore();
-
-      const klx = Math.max(58, Math.min(CSS_SIZE - 58, kx));
-      const nearBottom = ky > CSS_SIZE - 26;
-      const kly = nearBottom ? (ky - 9) : (ky + 9);
-      drawStrokedText(
-        k.killer_label + " \u2192 " + k.victim_label,
-        klx, kly, "#ffeb3b", "700 9.5px sans-serif", "center",
-        nearBottom ? "bottom" : "top"
-      );
     }}
 
     const nowMs = performance.now();
@@ -2573,6 +2616,22 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
         if (e.action === "kill" && e.t <= t && e.t >= t - 60) {{
           recent.push(fmtTime(e.t) + " " + e.id + " (" + (e.side || "?") + ")");
         }}
+      }}
+      const feed = [];
+      for (let i = 0; i < DATA.kills.length; i++) {{
+        const k = DATA.kills[i];
+        if (Math.abs(k.t - t) <= KILL_WINDOW_S) feed.push(fmtTime(k.t) + " " + k.killer_label + " → " + k.victim_label);
+      }}
+      killFeed.replaceChildren();
+      if (feed.length) {{
+        const hd = document.createElement("div");
+        hd.textContent = "Kills (±15 s):";
+        killFeed.appendChild(hd);
+        feed.reverse().forEach(function(line) {{
+          const d = document.createElement("div");
+          d.textContent = line;
+          killFeed.appendChild(d);
+        }});
       }}
       const mk = state.objectiveMarkers;
       objTimers.innerHTML =
@@ -2845,7 +2904,7 @@ def main() -> None:
 
     payload = build_replay_payload(raw_states, events, objectives, game, initial_t=initial_t)
     html_component = build_replay_component_html(payload)
-    components.html(html_component, height=1260, scrolling=False)
+    components.html(html_component, height=1500, scrolling=False)
 
     st.subheader("Kill log")
     q = st.text_input("Filter kill log (player / champion / MM:SS)", key="kill_filter").strip().lower()

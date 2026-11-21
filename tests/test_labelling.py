@@ -7,10 +7,12 @@ import numpy as np
 import pandas as pd
 
 from src.config import PROJECT_ROOT
+from src.fight_context import fight_context_mask
 from src.label_agreement import (
     OVERLAP_SIZE,
     POOL_SIZE,
     UNIQUE_BATCH_PER_LABELLER,
+    VALID_WINDOW_LABELS,
     build_or_load_window_pool,
     compute_label_agreement,
     fleiss_kappa,
@@ -30,6 +32,7 @@ def test_window_pool_300_stratification_and_hidden_source(tmp_path: Path):
     assert int(pool["is_overlap"].sum()) == OVERLAP_SIZE
     assert int((~pool["is_overlap"]).sum()) == POOL_SIZE - OVERLAP_SIZE
     assert "team_name" in pool.columns
+    assert not fight_context_mask(pool).any()  # no fight-context window in any stratum
 
     counts = pool["hidden_source"].value_counts().to_dict()
     assert counts == {"flagged_pattern": 100, "big_wp_swing": 100, "random": 100}
@@ -50,7 +53,7 @@ def test_window_pool_300_stratification_and_hidden_source(tmp_path: Path):
         force_rebuild=True,
     )
     assert "team_name" in pool_fallback.columns
-    assert len(pool_fallback) == POOL_SIZE
+    assert 0 < len(pool_fallback) <= POOL_SIZE
 
 
 def test_two_fake_labellers_concurrent_sessions_and_agreement(tmp_path: Path, monkeypatch):
@@ -58,7 +61,7 @@ def test_two_fake_labellers_concurrent_sessions_and_agreement(tmp_path: Path, mo
 
     # Copy pool files into isolated tmp_path so production review dir stays clean
     prod_pool = build_or_load_window_pool()
-    prod_pool.to_parquet(tmp_path / "window_pool_300.parquet", index=False)
+    prod_pool.to_parquet(tmp_path / "window_pool_300_v2.parquet", index=False)
     monkeypatch.setenv("STL_REVIEW_DIR", str(tmp_path))
 
     # Open two simultaneous browser/AppTest sessions for two fake labellers
@@ -156,6 +159,19 @@ def test_two_fake_labellers_concurrent_sessions_and_agreement(tmp_path: Path, mo
     assert ag["overall"]["n_shared_windows"] >= 10
     assert 0.70 <= ag["overall"]["percentage_agreement"] <= 1.0
     assert ag["overall"]["fleiss_kappa"] > 0.40
+
+    # "Not macro (fight)" is excluded from kappa like Skip, but counted per labeller
+    nm_windows = [w for w in q1 if w["is_overlap"]][10:12]
+    for w in nm_windows:
+        save_window_label("FakeChallenger1", "", w, "Not macro (fight)", review_dir=tmp_path)
+        save_window_label("FakeDiamond2", "", w, "Fine", review_dir=tmp_path)
+    ag2 = compute_label_agreement(review_dir=tmp_path)
+    assert ag2["overall"] == ag["overall"]
+    nm = ag2["not_macro_fight_by_labeller"]
+    assert nm["FakeChallenger1"]["n_not_macro_fight"] == 2 and nm["FakeDiamond2"]["n_not_macro_fight"] == 0
+    assert nm["FakeChallenger1"]["share"] == round(2 / nm["FakeChallenger1"]["n_labels"], 4)
+    assert "Not macro (fight)" in VALID_WINDOW_LABELS
+    assert labels_csv_path("FakeChallenger1", tmp_path).name == "labels_fakechallenger1_v2.csv"
 
     # Also test switching back and forth between Replay Viewer and Labelling & Rule Review in app/replay.py
     at_replay = AppTest.from_file(PROJECT_ROOT / "app" / "replay.py", default_timeout=60).run()

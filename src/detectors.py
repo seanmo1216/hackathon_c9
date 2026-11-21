@@ -11,6 +11,7 @@ import pandas as pd
 from app.replay import deep_link_url
 from src.config import ARTIFACTS_DIR, get_data_dir
 from src.discovery import ensure_baron_pit_counts
+from src.fight_context import fight_context_mask
 from src.window_features import WINDOW_FEATURES_PATH
 
 ACTIONS_PATH = ARTIFACTS_DIR / "actions.parquet"
@@ -81,8 +82,29 @@ TOP_6_BEHAVIOUR_DETECTORS: list[dict[str, Any]] = [
 ]
 
 
-def detect_actions(wf_df: pd.DataFrame) -> pd.DataFrame:
-    """Evaluate all top-6 behaviour detectors on active on-map windows and return actions DataFrame."""
+def drop_fight_context(
+    eligible: pd.DataFrame, events: pd.DataFrame | None = None
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Macro-only filter shared by detectors and rediscovery: drop fight-context windows (src.fight_context).
+
+    Returns (remaining windows, {short_code: n windows each detector would have flagged that were dropped})."""
+    fight = fight_context_mask(eligible, events).to_numpy(dtype=bool)
+    removed = {
+        str(s["short_code"]): int((s["detector_fn"](eligible).to_numpy(dtype=bool) & fight).sum())
+        for s in TOP_6_BEHAVIOUR_DETECTORS
+    }
+    return eligible.loc[~fight].copy(), removed
+
+
+def detect_actions(
+    wf_df: pd.DataFrame,
+    events: pd.DataFrame | None = None,
+    removed: dict[str, int] | None = None,
+) -> pd.DataFrame:
+    """Evaluate all top-6 behaviour detectors on active on-map, non-fight windows and return actions DataFrame.
+
+    `events`: kill events for the fight mask (None = load from artifacts/events). If `removed` is a dict it is
+    filled with the per-behaviour count of fight-context windows excluded."""
     df = ensure_baron_pit_counts(wf_df)
     if "team_name" not in df.columns:
         df = df.copy()
@@ -108,6 +130,9 @@ def detect_actions(wf_df: pd.DataFrame) -> pd.DataFrame:
         & df["delta_wp_30s"].notna()
     ].copy()
     eligible["player_name"] = eligible["player_name"].astype(str).str.strip()
+    eligible, rem = drop_fight_context(eligible, events)
+    if removed is not None:
+        removed.update(rem)
 
     base_cols = [
         "series_id", "game_id", "t_start", "t_end", "player_id", "player_name",
@@ -145,7 +170,7 @@ def detect_actions(wf_df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def summarize_actions(actions_df: pd.DataFrame) -> dict[str, Any]:
+def summarize_actions(actions_df: pd.DataFrame, removed: dict[str, int] | None = None) -> dict[str, Any]:
     """Summarize instance counts per behaviour and per player, plus 5 spot-check links."""
     by_behaviour: list[dict[str, Any]] = []
     for spec in TOP_6_BEHAVIOUR_DETECTORS:
@@ -157,6 +182,7 @@ def summarize_actions(actions_df: pd.DataFrame) -> dict[str, Any]:
             "action_name": spec["action_name"],
             "rule_expr": spec["rule_expr"],
             "n_instances": int(len(sub)),
+            "n_removed_fight_context": int((removed or {}).get(spec["short_code"], 0)),
             "n_games": int(sub["game_id"].nunique()) if len(sub) else 0,
             "n_players": int(sub["player_id"].nunique()) if len(sub) else 0,
             "mean_value_15s_pts": float(sub["value_15s_pts"].mean()) if len(sub) else float("nan"),
@@ -219,6 +245,7 @@ def summarize_actions(actions_df: pd.DataFrame) -> dict[str, Any]:
             break
 
     return {
+        "exclusion": "macro-only: fight-context windows excluded (src.fight_context)",
         "total_actions": int(len(actions_df)),
         "total_games": int(actions_df["game_id"].nunique()),
         "total_players": int(actions_df["player_id"].nunique()),
@@ -237,10 +264,11 @@ def run_detectors(
     summary_path: Path = DETECTORS_REPORT_PATH,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     wf_df = pd.read_parquet(wf_path)
-    actions_df = detect_actions(wf_df)
+    removed: dict[str, int] = {}
+    actions_df = detect_actions(wf_df, removed=removed)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     actions_df.to_parquet(out_path, index=False)
-    summary = summarize_actions(actions_df)
+    summary = summarize_actions(actions_df, removed)
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return actions_df, summary
 

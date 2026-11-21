@@ -42,7 +42,7 @@ Point code at data via env var: `STL_DATA_DIR` (default `data/stl-hackathon-2026
 - Each line = envelope `{occurredAt, sequenceNumber, events:[...]}`; each event has `type` (`{actor}-{action}-{target}`), `actor`, `target`, `seriesState` (full snapshot after the event), `seriesStateDelta`.
 - `!` in an action reverses an earlier event (e.g. `player-!purchased-item`). Undo when replaying.
 - **Positions** are piggybacked on events, not a fixed clock: median gap 2–3 s, p90 8–9 s, max 50–86 s. Interpolate; treat gaps > 10 s as unknown.
-- **Per player:** position, currentHealth, maxHealth, currentArmor, alive, respawnClock, money, netWorth, experiencePoints, inventory (name, quantity, equipped, stashed), abilities Q/W/E/R with `ready` flag, kills/deaths/assists, damage stats.
+- **Per player:** position, currentHealth, maxHealth, currentArmor, alive, respawnClock, money, netWorth, experiencePoints, inventory as a dict `{"items": [...]}` (read `player.get("inventory", {}).get("items", [])`; each item has id, name, quantity, equipped, stashed), abilities as a list of 4 dicts (ids like `rumble-q`) each with `ready`: true/false, kills/deaths/assists, damage stats.
 - **Per game:** clock, structures, nonPlayerCharacters (with respawn timers), draftActions, map bounds.
 - Events include kills, towers, plates, dragons (by type), baron, grubs, herald, Atakhan, level-ups, purchases, `player-lost-item` (consumables used), `player-used-ability` (**ultimates only**).
 - **Vision is mostly missing:**
@@ -98,7 +98,7 @@ Log notable uses of JetBrains IDEs / Air / Junie in `docs/workflow-log.md` (for 
 
 ## 9. Model routing in Air: cheapest first (Nov 2026)
 
-JetBrains AI credits are limited (~35 per 30 days per person). Default to the cheapest option that works.
+JetBrains AI credits are limited (AI Ultimate: 70 per 30 days per person; All Products Pack alone: 20). Default to the cheapest option that works.
 
 1. **Free first:** code completion, Junie Lite runs, Junie Local / local models, and any personal subscription used through Air (e.g. Claude Code in the terminal) cost no JetBrains credits.
 2. **Orchestrator (planning, task breakdown, review):** Gemini 4 Argon.
