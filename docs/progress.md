@@ -306,3 +306,24 @@ Running log of tasks from `docs/PLAN.md` in execution order.
   4. Regenerated `artifacts/wp_model/oof_predictions.parquet` and all 5 WP curve plots under `artifacts/wp_model/plots/`.
   5. Command: `.\.venv\Scripts\python.exe -m pytest tests/test_wp_model.py -q` → `11 passed in 2.75s`.
 - **Unverified / notes:** None.
+
+---
+
+## Step C — Smooth Canvas Replay with WP Timeline
+- **Status:** pass
+- **Files changed:** `app/replay.py`, `tests/test_replay.py`, `docs/progress.md`, `docs/workflow-log.md`
+- **Acceptance check & output:**
+  - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_replay.py -q` → `15 passed in 6.34s` (including headless Streamlit `AppTest` and headless Microsoft Edge browser test `test_headless_edge_browser_playback_and_wp_timeline`).
+  - **JSON payload structure (`build_replay_payload`):**
+    - Loads raw ~2 s player samples from `artifacts/states/{series_id}.parquet`, alive status, HP, kill events, and objective events once per game.
+    - Includes `timelines.wp_blue` (`[[t, value], ...]` populated from the Step B `artifacts/wp_model/oof_predictions.parquet`, `580` points for game `a314f0ab-93ec-4567-9eaf-db1fca0067f3`) and `annotations` (`[]`, structured as `[t_start, t_end, label, player_id, value]`).
+  - **60 fps HTML5 `<canvas>` minimap + synced WP timeline (`build_replay_component_html`):**
+    - Renders `#minimap-canvas` (`540x540` fixed CSS size) and `#wp-timeline-canvas` (`540x86` under the map) labeled `"Blue win probability (model estimate)"` with a vertical playhead and marker dot synced to `state.currentT` on every `requestAnimationFrame` tick (and click-to-scrub on the WP chart).
+    - Snap/fade threshold used: `MAX_WALK_SPEED_UPS = 600.0` units/s for recalls/teleports, `MAX_INTERP_GAP_S = 10.0` s for unknown-position fade.
+  - **Browser verification in headless Microsoft Edge (`msedge.exe --headless=new`):**
+    1. **Recall snaps to base (`> 600 units/s`):** Miss Fortune (`player_id=28898`, `t=233 -> 240 s`, `1,683 u/s`) holds `(3798.0, 11884.0)` at `t=236.5 s` (`mode="snap"`) and snaps to Blue fountain `(422.0, 599.0)` at `t=240.0 s`.
+    2. **Dead player does not glide and snaps to fountain on respawn:** Leona (`player_id=20733`, dead `t=400..411.8 s`) stays grey at death spot `(3659.0, 9692.0)` with `alive=False, mode="dead"` at `t=405.0 s`, and snaps to Red fountain `(14340.0, 14391.0)` at `t=412.0 s`.
+    3. **8x playback stays smooth:** Clicking `8x` and `Play` advances `state.currentT` from `232.0 s` to `240.0 s` across `60` `requestAnimationFrame` ticks (`60 fps`) with `0` Streamlit reruns, while updating `state.currentWpBlue` and the WP playhead.
+    4. **Side panels do not fade or unmount:** Verified `objNodeBefore === objNodeAfter` and `plNodeBefore === plNodeAfter` (`panels_same_dom_node=True`) and `Recent (60 s):` updates in-place inside `#objective-timers`.
+  - **Map background asset flag (Phase 5 note):** `app/replay.py` uses `app/assets/summoners_rift.png` (`512x512` PNG, `502,690` bytes, standard Summoner's Rift `map11.png` minimap texture from Riot Data Dragon) with a programmatic fallback if absent. **Flagged as a Riot/League asset for Phase 5 review/replacement.**
+- **Unverified / notes:** None.

@@ -294,12 +294,110 @@ def test_canvas_component_html_and_payload(tables):
     assert len(payload["players"]) == 10
     assert len(payload["towers"]) == 22
     assert len(payload["kills"]) > 0
+    assert "timelines" in payload and "wp_blue" in payload["timelines"]
+    assert len(payload["timelines"]["wp_blue"]) == 580
+    assert payload["timelines"]["wp_blue"][0][0] == 3.0
+    assert 0.0 < payload["timelines"]["wp_blue"][0][1] < 1.0
+    assert payload["annotations"] == []
 
     html = build_replay_component_html(payload)
     assert '<canvas id="minimap-canvas"' in html
+    assert '<canvas id="wp-timeline-canvas"' in html
+    assert "Blue win probability (model estimate)" in html
     assert "requestAnimationFrame(tick)" in html
     assert 'id="play-pause-btn"' in html
     assert 'id="time-scrubber"' in html
     for spd in (1, 2, 4, 8):
         assert f'data-speed="{spd}"' in html
     assert "Movement between samples is interpolated." in html
+
+
+def test_headless_edge_browser_playback_and_wp_timeline(tables):
+    import json
+    import subprocess
+
+    edge = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+    if not edge.exists():
+        pytest.skip("Microsoft Edge not installed")
+
+    games = list_games()
+    game = next(g for g in games if g["game_id"] == GAME)
+    payload = build_replay_payload(
+        tables["states"], tables["events"], tables["objectives"], game, initial_t=232.0
+    )
+    html = build_replay_component_html(payload)
+    harness = """<script>
+window.addEventListener("load", function() {
+  const D = window.__replayData;
+  const S = window.__replayState;
+  const interp = window.__interpolatePlayerAt;
+  const byPid = {};
+  D.players.forEach(function(p) { byPid[p.player_id] = p; });
+  const mf2365 = interp(byPid["28898"].samples, 236.5);
+  const mf240 = interp(byPid["28898"].samples, 240.0);
+  const leo405 = interp(byPid["20733"].samples, 405.0);
+  const leo412 = interp(byPid["20733"].samples, 412.0);
+  const wpStart = S.currentWpBlue;
+  const objNodeBefore = document.getElementById("objectives-tbody").firstElementChild;
+  const plNodeBefore = document.getElementById("players-tbody").firstElementChild;
+
+  document.querySelector('[data-speed="8"]').click();
+  document.getElementById("play-pause-btn").click();
+  let ts = 1000.0;
+  for (let i = 0; i <= 60; i++) {
+    window.__replayTick(ts);
+    ts += 1000.0 / 60.0;
+  }
+  const objNodeAfter = document.getElementById("objectives-tbody").firstElementChild;
+  const plNodeAfter = document.getElementById("players-tbody").firstElementChild;
+
+  const res = {
+    wp_series_len: D.timelines.wp_blue.length,
+    annotations_len: D.annotations.length,
+    wp_title: document.getElementById("wp-chart-title").textContent,
+    wp_val_start: Number(wpStart.toFixed(4)),
+    wp_val_end: Number(S.currentWpBlue.toFixed(4)),
+    wp_badge_end: document.getElementById("wp-current-val").textContent,
+    recall_236_5: [mf2365.x, mf2365.y, mf2365.mode],
+    recall_240_0: [mf240.x, mf240.y, mf240.mode],
+    dead_405_0: [leo405.x, leo405.y, leo405.alive, leo405.mode],
+    respawn_412_0: [leo412.x, leo412.y, leo412.alive, leo412.mode],
+    t_after_60_frames_at_8x: Number(S.currentT.toFixed(2)),
+    panels_same_dom_node: (objNodeBefore === objNodeAfter) && (plNodeBefore === plNodeAfter),
+    recent_box_has_text: document.getElementById("objective-timers").textContent.includes("Recent (60 s):")
+  };
+  const pre = document.createElement("pre");
+  pre.id = "browser-check-result";
+  pre.textContent = JSON.stringify(res);
+  document.body.appendChild(pre);
+});
+</script>"""
+    out_html = ARTIFACTS_DIR / "replay_browser_check.html"
+    try:
+        out_html.write_text(html.replace("</body>", harness + "</body>"), encoding="utf-8")
+        dom = subprocess.check_output(
+            [str(edge), "--headless=new", "--disable-gpu", "--dump-dom", str(out_html.resolve())],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    finally:
+        out_html.unlink(missing_ok=True)
+
+    tag = '<pre id="browser-check-result">'
+    start = dom.find(tag)
+    assert start != -1
+    end = dom.find("</pre>", start)
+    res = json.loads(dom[start + len(tag) : end])
+    assert res["wp_series_len"] == 580
+    assert res["annotations_len"] == 0
+    assert res["wp_title"] == "Blue win probability (model estimate)"
+    assert 0.0 < res["wp_val_start"] < 1.0
+    assert 0.0 < res["wp_val_end"] < 1.0
+    assert res["recall_236_5"] == [3798.0, 11884.0, "snap"]
+    assert res["recall_240_0"][:2] == [422.0, 599.0]
+    assert res["dead_405_0"] == [3659.0, 9692.0, False, "dead"]
+    assert res["respawn_412_0"][:3] == [14340.0, 14391.0, True]
+    assert res["t_after_60_frames_at_8x"] == 240.0
+    assert res["panels_same_dom_node"] is True
+    assert res["recent_box_has_text"] is True

@@ -691,14 +691,41 @@ def interpolate_frame(players: Sequence[Mapping[str, Any]], t: float) -> list[di
     return out
 
 
+@functools.lru_cache(maxsize=8)
+def _load_oof_wp_by_game(oof_path_str: str) -> dict[str, list[list[float]]]:
+    p = Path(oof_path_str)
+    if not p.exists():
+        return {}
+    df = pd.read_parquet(p, columns=["game_id", "t_seconds", "wp_pred"])
+    df = df.sort_values(["game_id", "t_seconds"], kind="stable")
+    out: dict[str, list[list[float]]] = {}
+    for gid, grp in df.groupby("game_id", sort=False):
+        ts = grp["t_seconds"].to_numpy(dtype=float)
+        wps = grp["wp_pred"].to_numpy(dtype=float)
+        out[str(gid)] = [[float(t), round(float(w), 4)] for t, w in zip(ts, wps)]
+    return out
+
+
+def load_game_wp_timeline(game_id: str, artifacts_dir: Path | None = None) -> list[list[float]]:
+    """Return `[[t, wp_blue], ...]` from `artifacts/wp_model/oof_predictions.parquet` for `game_id`."""
+    art = artifacts_dir or ARTIFACTS_DIR
+    oof_path = art / "wp_model" / "oof_predictions.parquet"
+    if not oof_path.exists():
+        return []
+    return list(_load_oof_wp_by_game(str(oof_path.resolve())).get(str(game_id), []))
+
+
 def build_replay_payload(
     raw_states: pd.DataFrame,
     events: pd.DataFrame,
     objectives: pd.DataFrame,
     game: Mapping[str, Any],
     initial_t: float,
+    timelines: Mapping[str, Any] | None = None,
+    annotations: Sequence[Any] | None = None,
+    artifacts_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Serialize one game's raw player samples (~2s), kills, and objectives for the 60fps canvas."""
+    """Serialize one game's raw player samples (~2s), kills, objectives, timelines, and annotations."""
     players = prepare_player_samples(raw_states)
     sides = team_sides(raw_states)
     names = {str(game.get("team1_id")): str(game.get("team1_name")),
@@ -712,6 +739,15 @@ def build_replay_payload(
 
     game_id = str(game.get("game_id", ""))
     series_id = str(game.get("series_id", ""))
+    if timelines is None:
+        timelines_dict: dict[str, Any] = {
+            "wp_blue": load_game_wp_timeline(game_id, artifacts_dir=artifacts_dir),
+        }
+    else:
+        timelines_dict = {str(k): list(v) for k, v in timelines.items()}
+        if "wp_blue" not in timelines_dict:
+            timelines_dict["wp_blue"] = load_game_wp_timeline(game_id, artifacts_dir=artifacts_dir)
+    annotations_list: list[Any] = list(annotations) if annotations is not None else []
     kill_log = build_kill_log(events, raw_states, game_id, series_id)
     kills_list: list[dict[str, Any]] = []
     for r in kill_log.itertuples(index=False):
@@ -788,6 +824,8 @@ def build_replay_payload(
         "objectives": obj_events,
         "kills": kills_list,
         "players": players,
+        "timelines": timelines_dict,
+        "annotations": annotations_list,
     }
 
 
@@ -839,6 +877,17 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   .interp-note {{
     margin-top: 6px; font-size: 12px; color: #8b949e;
     display: flex; justify-content: space-between; width: 100%; padding: 0 4px;
+  }}
+  .wp-chart-wrap {{
+    width: 100%; margin-top: 8px; padding-top: 6px; border-top: 1px solid #1f2a38;
+  }}
+  .wp-chart-header {{
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 12px; font-weight: 600; color: #c9d1d9; padding: 0 4px 4px 4px;
+  }}
+  #wp-timeline-canvas {{
+    width: 540px; height: 86px; max-width: 100%; display: block;
+    background: #0b131e; border: 1px solid #1f2a38; border-radius: 4px; cursor: pointer;
   }}
   .side-panel {{
     display: flex; flex-direction: column; gap: 10px;
@@ -899,6 +948,13 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
         <span>Movement between samples is interpolated.</span>
         <span id="deep-link-code" style="font-family:monospace;color:#6bb8ff;"></span>
       </div>
+      <div class="wp-chart-wrap">
+        <div class="wp-chart-header">
+          <span id="wp-chart-title">Blue win probability (model estimate)</span>
+          <span id="wp-current-val" style="font-family:monospace;color:#6bb8ff;">--</span>
+        </div>
+        <canvas id="wp-timeline-canvas" width="540" height="86"></canvas>
+      </div>
     </div>
 
     <div class="side-panel">
@@ -955,6 +1011,17 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
   canvas.height = CSS_SIZE * dpr;
   ctx.scale(dpr, dpr);
 
+  const wpCanvas = document.getElementById("wp-timeline-canvas");
+  const wpCtx = wpCanvas.getContext("2d");
+  const WP_W = 540;
+  const WP_H = 86;
+  wpCanvas.width = WP_W * dpr;
+  wpCanvas.height = WP_H * dpr;
+  wpCtx.scale(dpr, dpr);
+  const wpCurrentVal = document.getElementById("wp-current-val");
+  const wpSeries = (DATA.timelines && Array.isArray(DATA.timelines.wp_blue)) ? DATA.timelines.wp_blue : [];
+  const annotations = Array.isArray(DATA.annotations) ? DATA.annotations : [];
+
   const playBtn = document.getElementById("play-pause-btn");
   const scrubber = document.getElementById("time-scrubber");
   const timeDisplay = document.getElementById("time-display");
@@ -979,6 +1046,7 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     fps: 60,
     frameCount: 0,
     lastFramePlayers: [],
+    currentWpBlue: null,
   }};
   window.__replayState = state;
   window.__replayData = DATA;
@@ -999,6 +1067,122 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 
   function toCanvasX(wx) {{ return (wx / MAP_MAX) * CSS_SIZE; }}
   function toCanvasY(wy) {{ return ((MAP_MAX - wy) / MAP_MAX) * CSS_SIZE; }}
+
+  function interpolateWpAt(series, t) {{
+    if (!series || series.length === 0) return null;
+    const n = series.length;
+    if (t <= series[0][0]) return Number(series[0][1]);
+    if (t >= series[n - 1][0]) return Number(series[n - 1][1]);
+    let lo = 0, hi = n - 1;
+    while (lo + 1 < hi) {{
+      const mid = (lo + hi) >> 1;
+      if (series[mid][0] <= t) lo = mid;
+      else hi = mid;
+    }}
+    const t0 = Number(series[lo][0]), v0 = Number(series[lo][1]);
+    const t1 = Number(series[lo + 1][0]), v1 = Number(series[lo + 1][1]);
+    const dt = t1 - t0;
+    const alpha = dt > 0 ? ((t - t0) / dt) : 0.0;
+    return v0 + alpha * (v1 - v0);
+  }}
+  window.__interpolateWpAt = interpolateWpAt;
+
+  function renderWpChart(t) {{
+    wpCtx.clearRect(0, 0, WP_W, WP_H);
+    wpCtx.fillStyle = "#0b131e";
+    wpCtx.fillRect(0, 0, WP_W, WP_H);
+
+    const padL = 32, padR = 10, padT = 8, padB = 16;
+    const plotW = WP_W - padL - padR;
+    const plotH = WP_H - padT - padB;
+    const spanT = Math.max(1.0, DATA.max_t - DATA.min_t);
+    function tToX(sec) {{
+      return padL + Math.max(0, Math.min(1, (sec - DATA.min_t) / spanT)) * plotW;
+    }}
+    function wpToY(wp) {{
+      return padT + (1.0 - Math.max(0, Math.min(1, wp))) * plotH;
+    }}
+
+    // Grid & 50% line
+    wpCtx.save();
+    wpCtx.strokeStyle = "#1f2a38";
+    wpCtx.lineWidth = 1;
+    [0.0, 0.5, 1.0].forEach(function(lvl) {{
+      const gy = wpToY(lvl);
+      wpCtx.beginPath();
+      if (lvl === 0.5) wpCtx.setLineDash([4, 4]);
+      else wpCtx.setLineDash([]);
+      wpCtx.moveTo(padL, gy);
+      wpCtx.lineTo(padL + plotW, gy);
+      wpCtx.stroke();
+    }});
+    wpCtx.setLineDash([]);
+    wpCtx.fillStyle = "#8b949e";
+    wpCtx.font = "10px sans-serif";
+    wpCtx.textAlign = "right";
+    wpCtx.textBaseline = "middle";
+    wpCtx.fillText("100%", padL - 4, wpToY(1.0));
+    wpCtx.fillText("50%", padL - 4, wpToY(0.5));
+    wpCtx.fillText("0%", padL - 4, wpToY(0.0));
+    wpCtx.textAlign = "left";
+    wpCtx.textBaseline = "bottom";
+    wpCtx.fillText(fmtTime(DATA.min_t), padL, WP_H - 2);
+    wpCtx.textAlign = "right";
+    wpCtx.fillText(fmtTime(DATA.max_t), padL + plotW, WP_H - 2);
+    wpCtx.restore();
+
+    // Optional annotations: [t_start, t_end, label, player_id, value]
+    for (let i = 0; i < annotations.length; i++) {{
+      const a = annotations[i];
+      if (!Array.isArray(a) || a.length < 2) continue;
+      const ax0 = tToX(Number(a[0]));
+      const ax1 = tToX(Number(a[1]));
+      wpCtx.save();
+      wpCtx.fillStyle = "rgba(210, 153, 34, 0.25)";
+      wpCtx.fillRect(Math.min(ax0, ax1), padT, Math.max(2, Math.abs(ax1 - ax0)), plotH);
+      wpCtx.restore();
+    }}
+
+    // Blue WP curve
+    if (wpSeries.length > 0) {{
+      wpCtx.save();
+      wpCtx.strokeStyle = "#388bfd";
+      wpCtx.lineWidth = 1.6;
+      wpCtx.beginPath();
+      for (let i = 0; i < wpSeries.length; i++) {{
+        const px = tToX(wpSeries[i][0]);
+        const py = wpToY(wpSeries[i][1]);
+        if (i === 0) wpCtx.moveTo(px, py);
+        else wpCtx.lineTo(px, py);
+      }}
+      wpCtx.stroke();
+      wpCtx.restore();
+    }}
+
+    // Playhead synced to playback
+    const phX = tToX(t);
+    wpCtx.save();
+    wpCtx.strokeStyle = "#f0f6fc";
+    wpCtx.lineWidth = 1.4;
+    wpCtx.beginPath();
+    wpCtx.moveTo(phX, padT);
+    wpCtx.lineTo(phX, padT + plotH);
+    wpCtx.stroke();
+
+    const curWp = interpolateWpAt(wpSeries, t);
+    state.currentWpBlue = curWp;
+    if (curWp !== null) {{
+      const phY = wpToY(curWp);
+      wpCtx.fillStyle = "#388bfd";
+      wpCtx.strokeStyle = "#ffffff";
+      wpCtx.lineWidth = 1.5;
+      wpCtx.beginPath();
+      wpCtx.arc(phX, phY, 3.5, 0, Math.PI * 2);
+      wpCtx.fill();
+      wpCtx.stroke();
+    }}
+    wpCtx.restore();
+  }}
 
   function interpolatePlayerAt(samples, t) {{
     if (!samples || samples.length === 0) {{
@@ -1338,12 +1522,18 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
     }}
 
     const nowMs = performance.now();
+    renderWpChart(t);
     if (forceDom || (nowMs - state.lastDomUpdateTs >= 90)) {{
       state.lastDomUpdateTs = nowMs;
       scrubber.value = String(t.toFixed(2));
       const modeStr = state.isPlaying ? ("Playing " + state.speed + "x") : "Paused";
       timeDisplay.textContent = fmtTime(t) + " (" + t.toFixed(1) + "s) | " + modeStr;
       deepLinkCode.textContent = "?game_id=" + DATA.game_id + "&t=" + Math.round(t);
+      if (state.currentWpBlue !== null) {{
+        wpCurrentVal.textContent = (state.currentWpBlue * 100).toFixed(1) + "%";
+      }} else {{
+        wpCurrentVal.textContent = "n/a";
+      }}
 
       // Update Objectives table in-place
       for (let i = 0; i < objCells.length; i++) {{
@@ -1423,6 +1613,15 @@ def build_replay_component_html(payload: Mapping[str, Any], map_data_uri: str | 
 
   scrubber.addEventListener("input", function() {{
     state.currentT = Math.max(DATA.min_t, Math.min(DATA.max_t, Number(scrubber.value)));
+    renderFrame(true);
+  }});
+
+  wpCanvas.addEventListener("click", function(ev) {{
+    const rect = wpCanvas.getBoundingClientRect();
+    const padL = 32, padR = 10;
+    const plotW = Math.max(1, rect.width - padL - padR);
+    const relX = Math.max(0, Math.min(1, (ev.clientX - rect.left - padL) / plotW));
+    state.currentT = DATA.min_t + relX * (DATA.max_t - DATA.min_t);
     renderFrame(true);
   }});
 
@@ -1534,7 +1733,7 @@ def main() -> None:
 
     payload = build_replay_payload(raw_states, events, objectives, game, initial_t=initial_t)
     html_component = build_replay_component_html(payload)
-    components.html(html_component, height=650, scrolling=False)
+    components.html(html_component, height=760, scrolling=False)
 
     st.subheader("Kill log")
     q = st.text_input("Filter kill log (player / champion / MM:SS)", key="kill_filter").strip().lower()
