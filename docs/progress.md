@@ -391,3 +391,40 @@ Running log of tasks from `docs/PLAN.md` in execution order.
       - Example Cloud9 Kia highlights: **Thanatos** (`top`, `14–25 min`, cell `(12, 5)` `bot_lane`, `n=36`, `+0.28%` vs role, mean value `-1.29` WP pts, `?game_id=e2cadf31-d3f6-444a-a937-606a25000c12&t=1080&series_id=2825038`); **Blaber** (`jg`, `25+ min`, cell `(8, 4)` `own_jungle`, `n=48`, `+0.45%` vs role, mean value `-1.04` WP pts, `?game_id=cb309ffc-c8e1-4c18-bc98-da0769186711&t=1665&series_id=2796178`); **Loki** (`mid`, `25+ min`, cell `(7, 4)` `own_jungle`, `n=17`, `+0.31%` vs role, mean value `-2.61` WP pts, `?game_id=cc5c8d74-36cb-4230-b8b3-b48a65ea2fa6&t=2475&series_id=3000372`); **Zven** (`bot`, `25+ min`, cell `(10, 4)` `dragon_pit`, `n=29`, `+0.41%` vs role, mean value `-2.75` WP pts, `?game_id=aeb25ea8-4b5f-44c9-a7e7-bfd4e9465d7c&t=1695&series_id=2796222`); **Vulcan** (`sup`, `25+ min`, cell `(8, 7)` `mid_lane`, `n=50`, `+0.52%` vs role, mean value `-1.17` WP pts, `?game_id=a13c03df-d755-4aba-867f-ed2ca16432ec&t=2310&series_id=2964597`).
   - Command: `.\.venv\Scripts\python.exe -m pytest tests/test_heatmaps.py -q` → `3 passed in 0.87s`.
 - **Unverified / notes:** Caught and stripped trailing whitespace in `meta/players.csv` (`"Loki "` → `"Loki"`).
+
+### Task 4.6 — Value-guided discovery (`src/discovery.py`)
+- **Status:** pass
+- **Files changed:** `src/discovery.py`, `tests/test_discovery.py`, `docs/progress.md`, `docs/workflow-log.md`, `artifacts/discovery_report.md` (git-ignored), `artifacts/discovery/{discovery_report.md,candidate_patterns.json,candidate_patterns.csv,shap_importance.csv,shap_summary.png,metrics.json}` (git-ignored)
+- **Acceptance check & output:**
+  - Small 2-series test (`.\.venv\Scripts\python.exe -m src.discovery --series 2754338 2754505`): `4,578` eligible windows, `1,382` 1:1 matched case-control windows, `12` candidate patterns evaluated with replay links.
+  - Full run across all `1,737` games (`744` series, `1,727,828` eligible active on-map windows):
+    - **Matched case-control dataset:** `160,000` windows (`80,000` sharp-drop cases with `ΔWP_30s < -5.0` WP pts vs `80,000` controls with `ΔWP_30s >= -1.0` WP pt, matched `1:1` within `(role, game_phase, wp_start_decile)` strata).
+    - **Series-grouped 5-fold LightGBM classifier (`GroupKFold` by `series_id`):** Held-out ROC AUC = `0.6067`, Log Loss = `0.6717`, Brier = `0.2398`, Accuracy = `0.5738`.
+    - **Top 10 TreeSHAP features (`mean(|SHAP|)`):**
+      1. `next_dragon_timer` (`0.0819`, lower timer → higher drop risk)
+      2. `enemies_within_2500` (`0.0657`, more nearby enemies → higher drop risk)
+      3. `depth_from_own_base` (`0.0634`, nonlinear / skirmish depth)
+      4. `team_spread` (`0.0599`, higher spread → higher drop risk)
+      5. `game_time` (`0.0518`, context)
+      6. `time_since_death` (`0.0490`)
+      7. `dist_nearest_enemy` (`0.0440`, closer enemy → higher drop risk)
+      8. `team_alive_diff` (`0.0407`)
+      9. `next_baron_timer` (`0.0403`, lower timer → higher drop risk)
+      10. `unspent_gold` (`0.0397`, higher unspent gold → higher drop risk)
+    - **12 candidate macro patterns discovered (`>= 10` required, each with 3 replay deep links in `artifacts/discovery/discovery_report.md`):**
+      | # | Pattern ID | Candidate Pattern | `n` (Games) | Sharp-Drop Rate (Lift) | Mean 15 s Value (95% CI, WP pts) | Mean 30 s ΔWP (95% CI, WP pts) | Example Replay Link |
+      |---:|---|---|---:|---:|---:|---:|---|
+      | 1 | `P07_contesting_while_team_numbers_down` | Forward on map while team has fewer players alive (4v5/3v5) | 27,689 (1,732) | `27.2%` (`1.58x`) | `-1.20` (`[-1.29, -1.10]`) | `-1.53` (`[-1.64, -1.41]`) | `?game_id=2a0c9e10-95c8-4194-9dce-3931a78961b1&t=2055&series_id=2821006` |
+      | 2 | `P11_long_since_reset_isolated_with_gold` | Outside base > 150 s since reset with >= 1,500 unspent gold while outnumbered | 12,174 (1,683) | `21.1%` (`1.23x`) | `-0.56` (`[-0.68, -0.43]`) | `-0.79` (`[-0.95, -0.64]`) | `?game_id=6b29872a-b69e-478f-944e-d14087a2c057&t=1560&series_id=2782466` |
+      | 3 | `P10_forward_posture_against_enemy_baron` | Pushing past own tower line while enemy Baron buff is active | 16,156 (1,430) | `19.9%` (`1.15x`) | `-0.31` (`[-0.42, -0.20]`) | `-0.74` (`[-0.89, -0.59]`) | `?game_id=fcd4de56-994e-4198-9e0f-5aba16f5dc9f&t=2130&series_id=2783612` |
+      | 4 | `P08_high_team_spread_near_baron_late` | Team split wide (> 3,800 spread) while Baron is up/spawning in mid/late game | 4,504 (1,148) | `17.0%` (`0.98x`) | `-0.37` (`[-0.52, -0.22]`) | `-0.65` (`[-0.85, -0.46]`) | `?game_id=ddec53ce-2e06-492a-af76-3403b11d5622&t=2355&series_id=2781263` |
+      | 5 | `P02_outnumbered_near_spawning_objective` | Outnumbered locally near Dragon/Baron pit within 45 s of objective | 98,867 (1,736) | `24.5%` (`1.42x`) | `-0.42` (`[-0.47, -0.37]`) | `-0.43` (`[-0.49, -0.36]`) | `?game_id=fcd4de56-994e-4198-9e0f-5aba16f5dc9f&t=2130&series_id=2783612` |
+      | 6 | `P04_high_unspent_gold_before_objective` | Carrying >= 2,000 unspent gold outside base within 60 s of major objective | 4,131 (1,196) | `18.7%` (`1.09x`) | `-0.12` (`[-0.34, +0.09]`) | `-0.41` (`[-0.69, -0.13]`) | `?game_id=6b29872a-b69e-478f-944e-d14087a2c057&t=1605&series_id=2782466` |
+      | 7 | `P12_carry_frontlining_closest_to_enemy` | Bot/Mid carry positioned closer to enemies than to any teammate in mid/late game | 15,496 (1,725) | `17.8%` (`1.03x`) | `-0.32` (`[-0.41, -0.23]`) | `-0.32` (`[-0.43, -0.20]`) | `?game_id=fcd4de56-994e-4198-9e0f-5aba16f5dc9f&t=2130&series_id=2783612` |
+      | 8 | `P09_river_entry_isolated_no_ult` | Entering river/objective corridor without ultimate ready and isolated from allies | 23,862 (1,736) | `19.5%` (`1.13x`) | `-0.27` (`[-0.35, -0.20]`) | `-0.28` (`[-0.37, -0.18]`) | `?game_id=14c40711-a0ff-4a6d-b0f4-8b876452499c&t=2205&series_id=2820984` |
+      | 9 | `P03_low_hp_overstay_outnumbered` | Low HP (< 45%) far from own standing tower while locally outnumbered | 6,335 (1,265) | `19.1%` (`1.11x`) | `-0.26` (`[-0.45, -0.07]`) | `-0.22` (`[-0.47, +0.03]`) | `?game_id=fcd4de56-994e-4198-9e0f-5aba16f5dc9f&t=2130&series_id=2783612` |
+      | 10 | `P05_sidelane_overextension_outnumbered` | Mid/late-game sidelane push past river while locally outnumbered by enemies | 20,415 (1,735) | `15.7%` (`0.91x`) | `-0.12` (`[-0.20, -0.04]`) | `-0.20` (`[-0.30, -0.10]`) | `?game_id=f0f85553-7a92-40e3-9a79-7ed13b4c956f&t=1935&series_id=2847243` |
+      | 11 | `P01_deep_isolated_in_enemy_territory` | Deep in enemy territory while isolated from teammates | 80,986 (1,737) | `18.4%` (`1.07x`) | `-0.10` (`[-0.14, -0.07]`) | `-0.13` (`[-0.18, -0.08]`) | `?game_id=f0f85553-7a92-40e3-9a79-7ed13b4c956f&t=1935&series_id=2847243` |
+      | 12 | `P06_engage_with_team_ult_deficit_outnumbered` | Close enemy proximity while team has >= 2 fewer ults ready and no local numbers advantage | 30,710 (1,610) | `17.9%` (`1.04x`) | `+0.05` (`[-0.02, +0.12]`) | `-0.01` (`[-0.10, +0.08]`) | `?game_id=fcd4de56-994e-4198-9e0f-5aba16f5dc9f&t=2130&series_id=2783612` |
+  - Command: `.\.venv\Scripts\python.exe -m pytest -q` → `76 passed in 23.88s`.
+- **Unverified / notes:** Tasks 4.3, 4.4, and 4.7–4.10 are skipped per instructions because they require domain-lead behaviour definitions (`docs/behaviours.md`) or human expert labels (`labels.csv`).
